@@ -52,11 +52,10 @@ int device_count = 0;
 pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Forward declarations
-void handle_client(SSL* ssl, int client_fd);
-void handle_login(SSL* ssl, json_object* request);
-void handle_register(SSL* ssl, json_object* request);
-void handle_status(SSL* ssl);
-void send_response(SSL* ssl, const char* response);
+void handle_protocol_client(SSL* ssl, int client_fd);
+json_object* handle_protocol_status(SSL* ssl);
+json_object* handle_protocol_login(SSL* ssl, json_object* request);
+json_object* handle_protocol_register(SSL* ssl, json_object* request);
 char* get_cert_fingerprint(X509* cert);
 void hash_password(const char* password, char* output);
 int verify_password(const char* password, const char* hash);
@@ -151,7 +150,7 @@ int main(int argc, char** argv) {
         args->ssl = ssl;
         args->client_fd = client_fd;
 
-        pthread_create(&tid, NULL, (void* (*)(void*))handle_client, args);
+        pthread_create(&tid, NULL, (void* (*)(void*))handle_protocol_client, args);
         pthread_detach(tid);
     }
 
@@ -199,7 +198,7 @@ void init_server(void) {
     }
 
     // Set cipher list (TLS 1.3 ciphers)
-    if (!SSL_CTX_set_ciphersuites(ssl_ctx, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256")) {
+    if (!SSL_CTX_set_ciphersuites(ssl_ctx, "TLS_AES_256_GCM_SHA384")) {
         error_exit("Error setting cipher suites");
     }
 
@@ -224,142 +223,253 @@ void error_exit(const char* message) {
     exit(EXIT_FAILURE);
 }
 
-void handle_client(SSL* ssl, int client_fd) {
-    char buffer[BUFFER_SIZE];
-    int bytes;
+json_object* read_protocol_message(SSL* ssl) {
+    unsigned char length_buffer[4];
+    int bytes_read = 0;
 
-    // Read request
-    bytes = SSL_read(ssl, buffer, sizeof(buffer) - 1);
-    if (bytes <= 0) {
-        fprintf(stderr, "Error reading from client\n");
-        goto cleanup;
-    }
-
-    // Ensure null termination
-    buffer[bytes] = '\0';
-
-    // Parse HTTP request
-    char* method = strtok(buffer, " ");
-    char* path = strtok(NULL, " ");
-
-    if (!method || !path) {
-        fprintf(stderr, "Invalid HTTP request\n");
-        goto cleanup;
-    }
-
-    printf("Received %s request for %s\n", method, path);
-
-    // Find content length
-    int content_length = 0;
-    char* content = NULL;
-    char* header = strstr(buffer, "Content-Length: ");
-    if (header) {
-        sscanf(header, "Content-Length: %d", &content_length);
-
-        // Find the request body
-        content = strstr(buffer, "\r\n\r\n");
-        if (content) {
-            content += 4; // Move past \r\n\r\n
-
-            // If we don't have the complete body yet, read more
-            int body_bytes = bytes - (content - buffer);
-            if (body_bytes < content_length) {
-                // Read remaining bytes
-                char* temp_buffer = malloc(content_length - body_bytes + 1);
-                int remaining = SSL_read(ssl, temp_buffer, content_length - body_bytes);
-                if (remaining > 0) {
-                    temp_buffer[remaining] = '\0';
-                    strcat(content, temp_buffer);
-                }
-                free(temp_buffer);
-            }
+    // Read message length (4 bytes)
+    while (bytes_read < 4) {
+        int result = SSL_read(ssl, length_buffer + bytes_read, 4 - bytes_read);
+        if (result <= 0) {
+            int ssl_err = SSL_get_error(ssl, result);
+            fprintf(stderr, "Error reading message length: %d\n", ssl_err);
+            unsigned long error_code = ERR_get_error();
+            char error_string[256];
+            ERR_error_string_n(error_code, error_string, sizeof(error_string));
+            fprintf(stderr, "Detailed SSL error: %s\n", error_string);
+            return NULL;
         }
+        bytes_read += result;
     }
 
-    // Handle different endpoints
-    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/status") == 0) {
-        handle_status(ssl);
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/login") == 0) {
-        if (content && content_length > 0) {
-            // Parse JSON request
-            json_object* request = json_tokener_parse(content);
-            if (request) {
-                handle_login(ssl, request);
-                json_object_put(request); // Free JSON object
-            } else {
-                // Invalid JSON
-                const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                                     "Content-Type: application/json\r\n"
-                                     "Connection: close\r\n\r\n"
-                                     "{\"message\":\"Invalid JSON request\"}";
-                send_response(ssl, response);
-            }
-        } else {
-            // No request body
-            const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                                 "Content-Type: application/json\r\n"
-                                 "Connection: close\r\n\r\n"
-                                 "{\"message\":\"Request body required\"}";
-            send_response(ssl, response);
-        }
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/register") == 0) {
-        if (content && content_length > 0) {
-            // Parse JSON request
-            json_object* request = json_tokener_parse(content);
-            if (request) {
-                handle_register(ssl, request);
-                json_object_put(request); // Free JSON object
-            } else {
-                // Invalid JSON
-                const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                                     "Content-Type: application/json\r\n"
-                                     "Connection: close\r\n\r\n"
-                                     "{\"message\":\"Invalid JSON request\"}";
-                send_response(ssl, response);
-            }
-        } else {
-            // No request body
-            const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                                 "Content-Type: application/json\r\n"
-                                 "Connection: close\r\n\r\n"
-                                 "{\"message\":\"Request body required\"}";
-            send_response(ssl, response);
-        }
-    } else {
-        // Endpoint not found
-        const char* response = "HTTP/1.1 404 Not Found\r\n"
-                             "Content-Type: application/json\r\n"
-                             "Connection: close\r\n\r\n"
-                             "{\"message\":\"Endpoint not found\"}";
-        send_response(ssl, response);
+    // Convert bytes to integer (big-endian)
+    uint32_t message_length = (length_buffer[0] << 24) | (length_buffer[1] << 16) |
+                             (length_buffer[2] << 8) | length_buffer[3];
+
+    if (message_length > 65536) {  // Arbitrary limit to prevent overflow
+        fprintf(stderr, "Message too large: %u bytes\n", message_length);
+        return NULL;
     }
 
-cleanup:
-    // Cleanup
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
-    close(client_fd);
+    // Allocate buffer for message
+    char* message_buffer = (char*)malloc(message_length + 1);
+    if (!message_buffer) {
+        fprintf(stderr, "Failed to allocate memory for message\n");
+        return NULL;
+    }
+
+    // Read the message
+    bytes_read = 0;
+    while (bytes_read < message_length) {
+        int result = SSL_read(ssl, message_buffer + bytes_read, message_length - bytes_read);
+        if (result <= 0) {
+            int ssl_err = SSL_get_error(ssl, result);
+            fprintf(stderr, "Error reading message: %d\n", ssl_err);
+            free(message_buffer);
+            return NULL;
+        }
+        bytes_read += result;
+    }
+
+    // Null-terminate the string
+    message_buffer[message_length] = '\0';
+
+    // Parse JSON
+    struct json_tokener* tokener = json_tokener_new();
+    json_object* message = json_tokener_parse_ex(tokener, message_buffer, message_length);
+
+    enum json_tokener_error err = json_tokener_get_error(tokener);
+    if (err != json_tokener_success) {
+        fprintf(stderr, "Error parsing JSON: %s\n", json_tokener_error_desc(err));
+        json_tokener_free(tokener);
+        free(message_buffer);
+        return NULL;
+    }
+
+    json_tokener_free(tokener);
+    free(message_buffer);
+
+    return message;
 }
 
-void handle_login(SSL* ssl, json_object* request) {
-    json_object* username_obj = NULL;
-    json_object* password_obj = NULL;
-    json_object* device_id_obj = NULL;
-    json_object* public_key_obj = NULL;
+int send_protocol_message(SSL* ssl, json_object* message) {
+    const char* message_str = json_object_to_json_string(message);
+    uint32_t message_length = strlen(message_str);
 
-    // Extract fields from request
-    if (!json_object_object_get_ex(request, "username", &username_obj) ||
-        !json_object_object_get_ex(request, "password", &password_obj) ||
-        !json_object_object_get_ex(request, "deviceId", &device_id_obj)) {
+    // Prepare length buffer (big-endian)
+    unsigned char length_buffer[4];
+    length_buffer[0] = (message_length >> 24) & 0xFF;
+    length_buffer[1] = (message_length >> 16) & 0xFF;
+    length_buffer[2] = (message_length >> 8) & 0xFF;
+    length_buffer[3] = message_length & 0xFF;
 
-        // Missing required fields
-        const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                             "Content-Type: application/json\r\n"
-                             "Connection: close\r\n\r\n"
-                             "{\"message\":\"Missing required fields\"}";
-        send_response(ssl, response);
-        return;
+    // Send length prefix
+    int result = SSL_write(ssl, length_buffer, 4);
+    if (result <= 0) {
+        int ssl_err = SSL_get_error(ssl, result);
+        fprintf(stderr, "Error sending message length: %d\n", ssl_err);
+        return -1;
     }
+
+    // Send message
+    int bytes_sent = 0;
+    while (bytes_sent < message_length) {
+        result = SSL_write(ssl, message_str + bytes_sent, message_length - bytes_sent);
+        if (result <= 0) {
+            int ssl_err = SSL_get_error(ssl, result);
+            fprintf(stderr, "Error sending message: %d\n", ssl_err);
+            return -1;
+        }
+        bytes_sent += result;
+    }
+
+    return 0;
+}
+
+json_object* create_error_response(const char* request_id, int code, const char* message) {
+    json_object* response = json_object_new_object();
+    json_object_object_add(response, "type", json_object_new_string("error"));
+    json_object_object_add(response, "id", json_object_new_string(request_id));
+
+    json_object* data = json_object_new_object();
+    json_object_object_add(data, "code", json_object_new_int(code));
+    json_object_object_add(data, "message", json_object_new_string(message));
+
+    json_object_object_add(response, "data", data);
+
+    return response;
+}
+json_object* create_response(const char* request_id, const char* operation, json_object* data) {
+    json_object* response = json_object_new_object();
+    json_object_object_add(response, "type", json_object_new_string("response"));
+    json_object_object_add(response, "operation", json_object_new_string(operation));
+    json_object_object_add(response, "id", json_object_new_string(request_id));
+    json_object_object_add(response, "data", data);
+
+    return response;
+}
+void handle_protocol_client(SSL* ssl, int client_fd) {
+    while (1) {
+        // Read message from client
+        json_object* request = read_protocol_message(ssl);
+        if (!request) {
+            break;  // Error or client disconnected
+        }
+
+        // Extract message fields
+        json_object* type_obj;
+        json_object* operation_obj;
+        json_object* id_obj;
+
+        if (!json_object_object_get_ex(request, "type", &type_obj) ||
+            !json_object_object_get_ex(request, "operation", &operation_obj) ||
+            !json_object_object_get_ex(request, "id", &id_obj)) {
+
+            fprintf(stderr, "Invalid message format: missing required fields\n");
+            json_object_put(request);
+            break;
+        }
+
+        const char* type = json_object_get_string(type_obj);
+        const char* operation = json_object_get_string(operation_obj);
+        const char* id = json_object_get_string(id_obj);
+
+        // Only handle request types
+        if (strcmp(type, "request") != 0) {
+            fprintf(stderr, "Invalid message type: %s\n", type);
+            json_object_put(request);
+            continue;
+        }
+
+        // Handle different operations
+        json_object* response = NULL;
+
+        if (strcmp(operation, "status") == 0) {
+            response = handle_protocol_status(ssl);
+        } else if (strcmp(operation, "login") == 0) {
+            response = handle_protocol_login(ssl, request);
+        } else if (strcmp(operation, "register") == 0) {
+            response = handle_protocol_register(ssl, request);
+        } else {
+            // Unknown operation
+            response = create_error_response(id, 400, "Unknown operation");
+        }
+
+        // Add request ID to response
+        if (response) {
+            // ID should already be set in the response creator functions
+            send_protocol_message(ssl, response);
+            json_object_put(response);
+        }
+
+        json_object_put(request);
+    }
+}
+
+// Handle status request
+json_object* handle_protocol_status(SSL* ssl) {
+    // Get SSL session
+    SSL_SESSION* session = SSL_get_session(ssl);
+
+    // Get peer certificate
+    X509* cert = SSL_get_certificate(ssl);
+    char* fingerprint = get_cert_fingerprint(cert);
+
+    // Get protocol and cipher
+    const char* protocol = SSL_get_version(ssl);
+    const char* cipher = SSL_get_cipher(ssl);
+
+    // Get current time
+    time_t now = time(NULL);
+    char time_str[64];
+    strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
+
+    // Build response data
+    json_object* data = json_object_new_object();
+    json_object_object_add(data, "status", json_object_new_string("online"));
+    json_object_object_add(data, "serverTime", json_object_new_string(time_str));
+
+    // Add TLS information
+    json_object* tls_obj = json_object_new_object();
+    json_object_object_add(tls_obj, "protocol", json_object_new_string(protocol));
+    json_object_object_add(tls_obj, "cipher", json_object_new_string(cipher));
+
+    // Add certificate info if available
+    if (fingerprint) {
+        json_object_object_add(tls_obj, "certificateFingerprint", json_object_new_string(fingerprint));
+        free(fingerprint);
+    }
+
+    json_object_object_add(data, "tls", tls_obj);
+
+    return create_response("0", "status", data);  // Use a dummy ID since we don't have the request ID here
+}
+
+
+json_object* handle_protocol_login(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
+
+    // Extract data fields
+    json_object* data_obj;
+    if (!json_object_object_get_ex(request, "data", &data_obj)) {
+        return create_error_response(request_id, 400, "Missing data field");
+    }
+
+    json_object* username_obj;
+    json_object* password_obj;
+    json_object* device_id_obj;
+    json_object* public_key_obj;
+
+    if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
+        !json_object_object_get_ex(data_obj, "password", &password_obj) ||
+        !json_object_object_get_ex(data_obj, "deviceId", &device_id_obj)) {
+
+        return create_error_response(request_id, 400, "Missing required data fields");
+        }
 
     const char* username = json_object_get_string(username_obj);
     const char* password = json_object_get_string(password_obj);
@@ -367,10 +477,9 @@ void handle_login(SSL* ssl, json_object* request) {
 
     // Check if public key is provided
     const char* public_key = NULL;
-    if (json_object_object_get_ex(request, "publicKey", &public_key_obj)) {
+    if (json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
         public_key = json_object_get_string(public_key_obj);
     }
-
     // Lock database for thread safety
     pthread_mutex_lock(&db_mutex);
 
@@ -390,12 +499,7 @@ void handle_login(SSL* ssl, json_object* request) {
         pthread_mutex_unlock(&db_mutex);
 
         // Invalid credentials
-        const char* response = "HTTP/1.1 401 Unauthorized\r\n"
-                             "Content-Type: application/json\r\n"
-                             "Connection: close\r\n\r\n"
-                             "{\"message\":\"Invalid credentials\"}";
-        send_response(ssl, response);
-        return;
+        return create_error_response(request_id, 101, "Invalid credentials");
     }
 
     // Find or register device
@@ -441,52 +545,38 @@ void handle_login(SSL* ssl, json_object* request) {
 
     pthread_mutex_unlock(&db_mutex);
 
-    // Generate simple token (in a real app, use JWT)
-    char token[128];
-    snprintf(token, sizeof(token), "%s-%s-%ld", username, device_id, time(NULL));
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "success", json_object_new_boolean(1));
+    json_object_object_add(response_data, "username", json_object_new_string(username));
 
-    // Build JSON response
-    json_object* response_obj = json_object_new_object();
-    json_object_object_add(response_obj, "token", json_object_new_string(token));
-    json_object_object_add(response_obj, "username", json_object_new_string(username));
-
-    const char* json_response = json_object_to_json_string(response_obj);
-
-    // Build HTTP response
-    char http_response[BUFFER_SIZE];
-    snprintf(http_response, sizeof(http_response),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n"
-            "Connection: close\r\n"
-            "Content-Length: %zu\r\n\r\n"
-            "%s", strlen(json_response), json_response);
-
-    send_response(ssl, http_response);
-
-    json_object_put(response_obj); // Free JSON object
-
-    printf("User logged in: %s\n", username);
+    json_object_put(response_data);
+    return create_response(request_id, "login", response_data);
 }
 
-void handle_register(SSL* ssl, json_object* request) {
-    json_object* username_obj = NULL;
-    json_object* password_obj = NULL;
-    json_object* device_id_obj = NULL;
-    json_object* public_key_obj = NULL;
-
-    // Extract fields from request
-    if (!json_object_object_get_ex(request, "username", &username_obj) ||
-        !json_object_object_get_ex(request, "password", &password_obj) ||
-        !json_object_object_get_ex(request, "deviceId", &device_id_obj)) {
-
-        // Missing required fields
-        const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                             "Content-Type: application/json\r\n"
-                             "Connection: close\r\n\r\n"
-                             "{\"message\":\"Missing required fields\"}";
-        send_response(ssl, response);
-        return;
+json_object* handle_protocol_register(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
     }
+    const char* request_id = json_object_get_string(id_obj);
+
+    // Extract data fields
+    json_object* data_obj;
+    if (!json_object_object_get_ex(request, "data", &data_obj)) {
+        return create_error_response(request_id, 400, "Missing data field");
+    }
+
+    json_object* username_obj;
+    json_object* password_obj;
+    json_object* device_id_obj;
+    json_object* public_key_obj;
+
+    if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
+        !json_object_object_get_ex(data_obj, "password", &password_obj) ||
+        !json_object_object_get_ex(data_obj, "deviceId", &device_id_obj)) {
+
+        return create_error_response(request_id, 400, "Missing required fields");
+        }
 
     const char* username = json_object_get_string(username_obj);
     const char* password = json_object_get_string(password_obj);
@@ -494,10 +584,9 @@ void handle_register(SSL* ssl, json_object* request) {
 
     // Check if public key is provided
     const char* public_key = NULL;
-    if (json_object_object_get_ex(request, "publicKey", &public_key_obj)) {
+    if (json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
         public_key = json_object_get_string(public_key_obj);
     }
-
     // Lock database for thread safety
     pthread_mutex_lock(&db_mutex);
 
@@ -505,28 +594,14 @@ void handle_register(SSL* ssl, json_object* request) {
     for (int i = 0; i < user_count; i++) {
         if (strcmp(users[i].username, username) == 0) {
             pthread_mutex_unlock(&db_mutex);
-
-            // Username already taken
-            const char* response = "HTTP/1.1 400 Bad Request\r\n"
-                                 "Content-Type: application/json\r\n"
-                                 "Connection: close\r\n\r\n"
-                                 "{\"success\":false,\"message\":\"Username already exists\"}";
-            send_response(ssl, response);
-            return;
+            return create_error_response(request_id, 201, "Username already exists");
         }
     }
 
     // Check if we can add more users
     if (user_count >= 100) {
         pthread_mutex_unlock(&db_mutex);
-
-        // User limit reached
-        const char* response = "HTTP/1.1 503 Service Unavailable\r\n"
-                             "Content-Type: application/json\r\n"
-                             "Connection: close\r\n\r\n"
-                             "{\"success\":false,\"message\":\"User limit reached\"}";
-        send_response(ssl, response);
-        return;
+        return create_error_response(request_id, 202, "Database is full");
     }
 
     // Create new user
@@ -551,83 +626,13 @@ void handle_register(SSL* ssl, json_object* request) {
 
     pthread_mutex_unlock(&db_mutex);
 
-    // Build response
-    const char* response = "HTTP/1.1 201 Created\r\n"
-                         "Content-Type: application/json\r\n"
-                         "Connection: close\r\n\r\n"
-                         "{\"success\":true,\"message\":\"Registration successful\"}";
-    send_response(ssl, response);
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "success", json_object_new_boolean(1));
+    json_object_object_add(response_data, "username", json_object_new_string(username));
 
     printf("User registered: %s\n", username);
     printf("Device registered for %s: %.8s...\n", username, device_id);
-}
-
-void handle_status(SSL* ssl) {
-    // Get SSL session
-    SSL_SESSION* session = SSL_get_session(ssl);
-
-    // Get peer certificate
-    X509* cert = SSL_get_certificate(ssl);
-    char* fingerprint = get_cert_fingerprint(cert);
-
-    // Get protocol and cipher
-    const char* protocol = SSL_get_version(ssl);
-    const char* cipher = SSL_get_cipher(ssl);
-
-    // Get current time
-    time_t now = time(NULL);
-    char time_str[64];
-    strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
-
-    // Build JSON response
-    json_object* response_obj = json_object_new_object();
-    json_object_object_add(response_obj, "status", json_object_new_string("online"));
-    json_object_object_add(response_obj, "serverTime", json_object_new_string(time_str));
-
-    // Add TLS information
-    json_object* tls_obj = json_object_new_object();
-    json_object_object_add(tls_obj, "protocol", json_object_new_string(protocol));
-    json_object_object_add(tls_obj, "cipher", json_object_new_string(cipher));
-
-    // Add certificate info if available
-    if (fingerprint) {
-        json_object_object_add(tls_obj, "certificateFingerprint", json_object_new_string(fingerprint));
-        free(fingerprint);
-    }
-
-    json_object_object_add(response_obj, "tls", tls_obj);
-
-    const char* json_response = json_object_to_json_string(response_obj);
-
-    // Build HTTP response
-    char http_response[BUFFER_SIZE];
-    snprintf(http_response, sizeof(http_response),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n"
-            "Connection: close\r\n"
-            "Content-Length: %zu\r\n\r\n"
-            "%s", strlen(json_response), json_response);
-
-    send_response(ssl, http_response);
-
-    json_object_put(response_obj); // Free JSON object
-}
-
-void send_response(SSL* ssl, const char* response) {
-    int len = strlen(response);
-    int total = 0;
-    int sent;
-
-    // Send all data
-    while (total < len) {
-        sent = SSL_write(ssl, response + total, len - total);
-        if (sent <= 0) {
-            // Handle error
-            fprintf(stderr, "Error sending response\n");
-            break;
-        }
-        total += sent;
-    }
+    return create_response(request_id, "register", response_data);
 }
 
 char* get_cert_fingerprint(X509* cert) {

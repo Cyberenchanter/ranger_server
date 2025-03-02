@@ -8,7 +8,6 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
 include_directories(
         /usr/local/include/openssl
         /usr/include/json-c
-
 )
 
 # Link directories
