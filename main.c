@@ -45,6 +45,10 @@ typedef struct {
     time_t last_login;
 } Device;
 
+typedef struct {
+    SSL* ssl;
+    int client_fd;
+} Client_args;
 User users[100];
 Device devices[100];
 int user_count = 0;
@@ -52,8 +56,8 @@ int device_count = 0;
 pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Forward declarations
-void handle_protocol_client(SSL* ssl, int client_fd);
-json_object* handle_protocol_status(SSL* ssl);
+void* handle_protocol_client(void* arg);
+json_object* handle_protocol_status(SSL* ssl, json_object* request);
 json_object* handle_protocol_login(SSL* ssl, json_object* request);
 json_object* handle_protocol_register(SSL* ssl, json_object* request);
 char* get_cert_fingerprint(X509* cert);
@@ -117,7 +121,7 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        printf("Client connected from %s:%d\n",
+        printf("Client connecting from %s:%d\n",
                inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
 
         // Create new SSL connection
@@ -143,10 +147,7 @@ int main(int argc, char** argv) {
         printf("SSL connection using %s\n", SSL_get_cipher(ssl));
 
         // Create thread to handle client
-        struct client_args {
-            SSL* ssl;
-            int client_fd;
-        } *args = malloc(sizeof(struct client_args));
+        Client_args *args = malloc(sizeof(Client_args));
         args->ssl = ssl;
         args->client_fd = client_fd;
 
@@ -226,19 +227,38 @@ void error_exit(const char* message) {
 json_object* read_protocol_message(SSL* ssl) {
     unsigned char length_buffer[4];
     int bytes_read = 0;
-
     // Read message length (4 bytes)
     while (bytes_read < 4) {
         int result = SSL_read(ssl, length_buffer + bytes_read, 4 - bytes_read);
         if (result <= 0) {
             int ssl_err = SSL_get_error(ssl, result);
-            fprintf(stderr, "Error reading message length: %d\n", ssl_err);
+
+
+            if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+                // Non-blocking operation would block, try again
+                fprintf(stderr, "SSL operation would block, retrying...\n");
+                usleep(10000); // Sleep 10ms before retrying
+                continue;
+            }
+            if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+                fprintf(stderr, "Client closed connection.\n");
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+                return NULL;
+            }
+            // For other errors, get detailed information
             unsigned long error_code = ERR_get_error();
             char error_string[256];
             ERR_error_string_n(error_code, error_string, sizeof(error_string));
+            fprintf(stderr, "Error reading message length: %d\n", ssl_err);
             fprintf(stderr, "Detailed SSL error: %s\n", error_string);
+
+            // Before giving up, try to reset SSL error queue
+            ERR_clear_error();
+
             return NULL;
         }
+
         bytes_read += result;
     }
 
@@ -348,7 +368,13 @@ json_object* create_response(const char* request_id, const char* operation, json
 
     return response;
 }
-void handle_protocol_client(SSL* ssl, int client_fd) {
+void* handle_protocol_client(void* arg) {
+    Client_args* args = arg;
+    SSL* ssl = args->ssl;
+    int client_fd = args->client_fd;
+
+    // Now free the args structure since we've extracted what we need
+    free(args);
     while (1) {
         // Read message from client
         json_object* request = read_protocol_message(ssl);
@@ -373,7 +399,6 @@ void handle_protocol_client(SSL* ssl, int client_fd) {
         const char* type = json_object_get_string(type_obj);
         const char* operation = json_object_get_string(operation_obj);
         const char* id = json_object_get_string(id_obj);
-
         // Only handle request types
         if (strcmp(type, "request") != 0) {
             fprintf(stderr, "Invalid message type: %s\n", type);
@@ -385,7 +410,7 @@ void handle_protocol_client(SSL* ssl, int client_fd) {
         json_object* response = NULL;
 
         if (strcmp(operation, "status") == 0) {
-            response = handle_protocol_status(ssl);
+            response = handle_protocol_status(ssl, request);
         } else if (strcmp(operation, "login") == 0) {
             response = handle_protocol_login(ssl, request);
         } else if (strcmp(operation, "register") == 0) {
@@ -407,7 +432,12 @@ void handle_protocol_client(SSL* ssl, int client_fd) {
 }
 
 // Handle status request
-json_object* handle_protocol_status(SSL* ssl) {
+json_object* handle_protocol_status(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
     // Get SSL session
     SSL_SESSION* session = SSL_get_session(ssl);
 
@@ -442,7 +472,7 @@ json_object* handle_protocol_status(SSL* ssl) {
 
     json_object_object_add(data, "tls", tls_obj);
 
-    return create_response("0", "status", data);  // Use a dummy ID since we don't have the request ID here
+    return create_response(request_id, "status", data);  // Use a dummy ID since we don't have the request ID here
 }
 
 
