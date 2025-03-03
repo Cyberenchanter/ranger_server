@@ -8,6 +8,7 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
 include_directories(
         /usr/local/include/openssl
         /usr/include/json-c
+        /usr/include/hiredis
 )
 
 # Link directories
@@ -15,9 +16,12 @@ link_directories(
         /usr/local/lib
         /usr/local/lib64
 )
-add_executable(ranger_server main.c)
+add_executable(ranger_server ranger_server.c
+        database.c
+        database.h)
 
 target_link_libraries(ranger_server
+        /usr/lib/x86_64-linux-gnu/libhiredis.a
         /usr/local/lib/liboqsprovider.a
         /usr/local/lib/liboqs.a
         /usr/local/lib64/libssl.a

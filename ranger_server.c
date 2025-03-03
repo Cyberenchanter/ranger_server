@@ -1,3 +1,4 @@
+#include "database.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,10 @@
 #endif
 #define MAX_CLIENTS 10
 #define BUFFER_SIZE 4096
+
+#define REDIS_HOST "127.0.0.1"
+#define REDIS_PORT 6379
+#define REDIS_PASSWORD NULL
 
 // User database (simplified for demo)
 typedef struct {
@@ -161,7 +166,6 @@ int main(int argc, char** argv) {
 
     return 0;
 }
-
 void init_server(void) {
     // Initialize OpenSSL
     SSL_library_init();
@@ -204,6 +208,14 @@ void init_server(void) {
     }
 
     printf("Server initialized with TLS 1.3 only\n");
+
+    // Initialize database connection
+    if (!db_init(REDIS_HOST, REDIS_PORT, REDIS_PASSWORD)) {
+        fprintf(stderr, "Database connection error: %s\n", db_get_last_error());
+        exit(EXIT_FAILURE);
+    }
+
+    printf("Connected to database server at %s:%d\n", REDIS_HOST, REDIS_PORT);
 }
 
 void cleanup_server(void) {
@@ -216,7 +228,11 @@ void cleanup_server(void) {
     EVP_cleanup();
     CRYPTO_cleanup_all_ex_data();
     ERR_free_strings();
+
+    // Close database connection
+    db_cleanup();
 }
+
 
 void error_exit(const char* message) {
     perror(message);
@@ -227,6 +243,7 @@ void error_exit(const char* message) {
 json_object* read_protocol_message(SSL* ssl) {
     unsigned char length_buffer[4];
     int bytes_read = 0;
+    // fprintf(stderr, "Reading...\n");
     // Read message length (4 bytes)
     while (bytes_read < 4) {
         int result = SSL_read(ssl, length_buffer + bytes_read, 4 - bytes_read);
@@ -308,14 +325,14 @@ json_object* read_protocol_message(SSL* ssl) {
 
     json_tokener_free(tokener);
     free(message_buffer);
-
+    // fprintf(stdout, "%s\n", json_object_to_json_string(message));
     return message;
 }
 
 int send_protocol_message(SSL* ssl, json_object* message) {
     const char* message_str = json_object_to_json_string(message);
     uint32_t message_length = strlen(message_str);
-
+    // fprintf(stderr, "Sending...\n");
     // Prepare length buffer (big-endian)
     unsigned char length_buffer[4];
     length_buffer[0] = (message_length >> 24) & 0xFF;
@@ -342,7 +359,7 @@ int send_protocol_message(SSL* ssl, json_object* message) {
         }
         bytes_sent += result;
     }
-
+    // fprintf(stdout, "%s\n", json_object_to_json_string(message));
     return 0;
 }
 
@@ -431,13 +448,13 @@ void* handle_protocol_client(void* arg) {
     }
 }
 
-// Handle status request
 json_object* handle_protocol_status(SSL* ssl, json_object* request) {
     json_object* id_obj;
     if (!json_object_object_get_ex(request, "id", &id_obj)) {
         return create_error_response("0", 400, "Missing request ID");
     }
     const char* request_id = json_object_get_string(id_obj);
+
     // Get SSL session
     SSL_SESSION* session = SSL_get_session(ssl);
 
@@ -472,9 +489,8 @@ json_object* handle_protocol_status(SSL* ssl, json_object* request) {
 
     json_object_object_add(data, "tls", tls_obj);
 
-    return create_response(request_id, "status", data);  // Use a dummy ID since we don't have the request ID here
+    return create_response(request_id, "status", data);
 }
-
 
 json_object* handle_protocol_login(SSL* ssl, json_object* request) {
     json_object* id_obj;
@@ -497,9 +513,8 @@ json_object* handle_protocol_login(SSL* ssl, json_object* request) {
     if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
         !json_object_object_get_ex(data_obj, "password", &password_obj) ||
         !json_object_object_get_ex(data_obj, "deviceId", &device_id_obj)) {
-
         return create_error_response(request_id, 400, "Missing required data fields");
-        }
+    }
 
     const char* username = json_object_get_string(username_obj);
     const char* password = json_object_get_string(password_obj);
@@ -510,76 +525,46 @@ json_object* handle_protocol_login(SSL* ssl, json_object* request) {
     if (json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
         public_key = json_object_get_string(public_key_obj);
     }
-    // Lock database for thread safety
-    pthread_mutex_lock(&db_mutex);
 
-    // Find user
-    int found = 0;
-    int user_index = -1;
-
-    for (int i = 0; i < user_count; i++) {
-        if (strcmp(users[i].username, username) == 0) {
-            found = 1;
-            user_index = i;
-            break;
-        }
-    }
-
-    if (!found || !verify_password(password, users[user_index].password_hash)) {
-        pthread_mutex_unlock(&db_mutex);
-
-        // Invalid credentials
+    // Verify user credentials
+    if (!db_verify_credentials(username, password)) {
         return create_error_response(request_id, 101, "Invalid credentials");
     }
 
-    // Find or register device
-    int device_found = 0;
-    int device_index = -1;
+    // Find device
+    db_device_t device;
+    db_error_t err = db_find_device(device_id, &device);
 
-    for (int i = 0; i < device_count; i++) {
-        if (strcmp(devices[i].user_id, username) == 0 &&
-            strcmp(devices[i].device_id, device_id) == 0) {
-            device_found = 1;
-            device_index = i;
-            break;
-        }
-    }
-
-    if (!device_found) {
+    if (err == DB_ERROR_NOT_FOUND) {
         // Register new device
-        if (device_count < 100) {
-            strcpy(devices[device_count].user_id, username);
-            strcpy(devices[device_count].device_id, device_id);
-
-            if (public_key) {
-                strcpy(devices[device_count].public_key, public_key);
-            } else {
-                strcpy(devices[device_count].public_key, "");
-            }
-
-            devices[device_count].last_login = time(NULL);
-            device_index = device_count;
-            device_count++;
-
-            printf("New device registered for %s: %.8s...\n", username, device_id);
+        err = db_register_device(device_id, username, public_key);
+        if (err != DB_SUCCESS) {
+            return create_error_response(request_id, 500, "Error registering device");
         }
-    } else {
+        printf("New device registered for %s: %.8s...\n", username, device_id);
+    } else if (err == DB_SUCCESS) {
         // Update existing device
-        devices[device_index].last_login = time(NULL);
+        err = db_update_device_login(device_id, username, public_key);
+        if (err != DB_SUCCESS) {
+            return create_error_response(request_id, 500, "Error updating device");
+        }
 
-        if (public_key && strcmp(devices[device_index].public_key, public_key) != 0) {
-            strcpy(devices[device_index].public_key, public_key);
+        if (strcmp(device.user_id, username) != 0) {
+            printf("Device %s ownership transferred to %s\n", device_id, username);
+        }
+
+        if (public_key) {
             printf("Updated public key for device: %.8s...\n", device_id);
         }
+    } else {
+        // Database error
+        return create_error_response(request_id, 500, "Database error");
     }
-
-    pthread_mutex_unlock(&db_mutex);
 
     json_object* response_data = json_object_new_object();
     json_object_object_add(response_data, "success", json_object_new_boolean(1));
     json_object_object_add(response_data, "username", json_object_new_string(username));
 
-    json_object_put(response_data);
     return create_response(request_id, "login", response_data);
 }
 
@@ -604,9 +589,8 @@ json_object* handle_protocol_register(SSL* ssl, json_object* request) {
     if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
         !json_object_object_get_ex(data_obj, "password", &password_obj) ||
         !json_object_object_get_ex(data_obj, "deviceId", &device_id_obj)) {
-
         return create_error_response(request_id, 400, "Missing required fields");
-        }
+    }
 
     const char* username = json_object_get_string(username_obj);
     const char* password = json_object_get_string(password_obj);
@@ -617,51 +601,29 @@ json_object* handle_protocol_register(SSL* ssl, json_object* request) {
     if (json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
         public_key = json_object_get_string(public_key_obj);
     }
-    // Lock database for thread safety
-    pthread_mutex_lock(&db_mutex);
 
-    // Check if username already exists
-    for (int i = 0; i < user_count; i++) {
-        if (strcmp(users[i].username, username) == 0) {
-            pthread_mutex_unlock(&db_mutex);
-            return create_error_response(request_id, 201, "Username already exists");
-        }
+    // Create user
+    db_error_t err = db_create_user(username, password);
+
+    if (err == DB_ERROR_DUPLICATE) {
+        return create_error_response(request_id, 201, "Username already exists");
+    } else if (err != DB_SUCCESS) {
+        return create_error_response(request_id, 500, "Error creating user");
     }
-
-    // Check if we can add more users
-    if (user_count >= 100) {
-        pthread_mutex_unlock(&db_mutex);
-        return create_error_response(request_id, 202, "Database is full");
-    }
-
-    // Create new user
-    strcpy(users[user_count].username, username);
-    hash_password(password, users[user_count].password_hash);
-    users[user_count].created_at = time(NULL);
 
     // Register device
-    strcpy(devices[device_count].user_id, username);
-    strcpy(devices[device_count].device_id, device_id);
-
-    if (public_key) {
-        strcpy(devices[device_count].public_key, public_key);
-    } else {
-        strcpy(devices[device_count].public_key, "");
+    err = db_register_device(device_id, username, public_key);
+    if (err != DB_SUCCESS) {
+        return create_error_response(request_id, 500, "Error registering device");
     }
 
-    devices[device_count].last_login = time(NULL);
-
-    user_count++;
-    device_count++;
-
-    pthread_mutex_unlock(&db_mutex);
+    printf("User registered: %s\n", username);
+    printf("Device registered for %s: %.8s...\n", username, device_id);
 
     json_object* response_data = json_object_new_object();
     json_object_object_add(response_data, "success", json_object_new_boolean(1));
     json_object_object_add(response_data, "username", json_object_new_string(username));
 
-    printf("User registered: %s\n", username);
-    printf("Device registered for %s: %.8s...\n", username, device_id);
     return create_response(request_id, "register", response_data);
 }
 

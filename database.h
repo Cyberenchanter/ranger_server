@@ -1,0 +1,124 @@
+#ifndef DATABASE_H
+#define DATABASE_H
+
+#include <stdbool.h>
+#include <time.h>
+
+/**
+ * Database error codes
+ */
+typedef enum {
+    DB_SUCCESS = 0,
+    DB_ERROR_CONNECTION = 1,
+    DB_ERROR_QUERY = 2,
+    DB_ERROR_NOT_FOUND = 3,
+    DB_ERROR_DUPLICATE = 4,
+    DB_ERROR_AUTH = 5,
+    DB_ERROR_UNKNOWN = 99
+} db_error_t;
+
+/**
+ * Database user structure
+ */
+typedef struct {
+    char username[64];
+    char password_hash[65]; // SHA-256 hex string (64 chars + null)
+    time_t created_at;
+} db_user_t;
+
+/**
+ * Database device structure
+ */
+typedef struct {
+    char device_id[64];
+    char public_key[2048];
+    char user_id[64];
+    time_t last_login;
+} db_device_t;
+
+/**
+ * Initialize the database connection
+ * 
+ * @param host The database host (e.g., "127.0.0.1")
+ * @param port The database port (e.g., 6379 for Redis)
+ * @param password The database password (NULL if no password)
+ * @return true if connection was successful, false otherwise
+ */
+bool db_init(const char* host, int port, const char* password);
+
+/**
+ * Close the database connection and release resources
+ */
+void db_cleanup(void);
+
+/**
+ * Check if the database connection is alive
+ * 
+ * @return true if connected, false otherwise
+ */
+bool db_ping(void);
+
+/**
+ * Find a user by username
+ * 
+ * @param username The username to look for
+ * @param user Pointer to user structure to fill (if found)
+ * @return error code (DB_SUCCESS if found)
+ */
+db_error_t db_find_user(const char* username, db_user_t* user);
+
+/**
+ * Verify user credentials
+ * 
+ * @param username The username
+ * @param password The password (plaintext)
+ * @return true if credentials are valid, false otherwise
+ */
+bool db_verify_credentials(const char* username, const char* password);
+
+/**
+ * Create a new user
+ * 
+ * @param username The username
+ * @param password The password (plaintext)
+ * @return error code (DB_SUCCESS if user was created)
+ */
+db_error_t db_create_user(const char* username, const char* password);
+
+/**
+ * Find a device by device ID
+ * 
+ * @param device_id The device ID to look for
+ * @param device Pointer to device structure to fill (if found)
+ * @return error code (DB_SUCCESS if found)
+ */
+db_error_t db_find_device(const char* device_id, db_device_t* device);
+
+/**
+ * Update device login information
+ * 
+ * @param device_id The device ID
+ * @param username The username of the device owner
+ * @param public_key The public key (can be NULL)
+ * @return error code (DB_SUCCESS if device was updated)
+ */
+db_error_t db_update_device_login(const char* device_id, const char* username, const char* public_key);
+
+/**
+ * Register a new device
+ * 
+ * @param device_id The device ID
+ * @param username The username of the device owner
+ * @param public_key The public key (can be NULL)
+ * @return error code (DB_SUCCESS if device was registered)
+ */
+db_error_t db_register_device(const char* device_id, const char* username, const char* public_key);
+
+/**
+ * Get the last database error message
+ * 
+ * @return The error message string
+ */
+const char* db_get_last_error(void);
+
+#endif /* DATABASE_H */
