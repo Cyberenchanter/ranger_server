@@ -56,6 +56,8 @@ json_object* handle_protocol_register(SSL* ssl, json_object* request);
 json_object* handle_protocol_register_prekeys(SSL* ssl, json_object* request);
 json_object* handle_protocol_get_prekeys(SSL* ssl, json_object* request);
 json_object* handle_protocol_send_message(SSL* ssl, json_object* request);
+json_object* handle_protocol_get_prekey_count(SSL* ssl, json_object* request);
+json_object* handle_protocol_get_messages(SSL* ssl, json_object* request);
 char* get_cert_fingerprint(X509* cert);
 void hash_password(const char* password, char* output);
 int verify_password(const char* password, const char* hash);
@@ -607,6 +609,10 @@ void* handle_protocol_client(void* arg) {
             response = handle_protocol_get_prekeys(ssl, request);
         } else if (strcmp(operation, "send_message") == 0) {
             response = handle_protocol_send_message(ssl, request);
+        } else if (strcmp(operation, "get_prekey_count") == 0) {
+            response = handle_protocol_get_prekey_count(ssl, request);
+        } else if (strcmp(operation, "get_messages") == 0) {
+            response = handle_protocol_get_messages(ssl, request);
         } else {
             // Unknown operation
             response = create_error_response(id, 400, "Unknown operation");
@@ -1016,4 +1022,125 @@ json_object* handle_protocol_send_message(SSL* ssl, json_object* request) {
     json_object_object_add(response_data, "success", json_object_new_boolean(1));
 
     return create_response(request_id, "send_message", response_data);
+}
+
+json_object* handle_protocol_get_prekey_count(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
+
+    // Extract device ID
+    json_object* device_id_obj;
+    if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
+        return create_error_response(request_id, 400, "Missing deviceid field");
+    }
+    const char* device_id = json_object_get_string(device_id_obj);
+
+    // Verify signature
+    json_object* signature_obj;
+    if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
+        return create_error_response(request_id, 400, "Missing signature field");
+    }
+
+    // Find device and validate signature
+    db_device_t device;
+    if (db_find_device(device_id, &device) != DB_SUCCESS) {
+        return create_error_response(request_id, 404, "Device not found");
+    }
+
+    if (verify_json_with_ecdsa(request, device.public_key) != 1) {
+        return create_error_response(request_id, 401, "Signature verification failed");
+    }
+
+    // Get pre-key count
+    int count = 0;
+    db_error_t err = db_get_prekey_count(device_id, &count);
+    if (err != DB_SUCCESS) {
+        return create_error_response(request_id, 500, "Failed to retrieve pre-key count");
+    }
+
+    // Build response
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "count", json_object_new_int(count));
+
+    return create_response(request_id, "get_prekey_count", response_data);
+}
+
+// Handler for retrieving pending messages
+json_object* handle_protocol_get_messages(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
+
+    // Extract device ID
+    json_object* device_id_obj;
+    if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
+        return create_error_response(request_id, 400, "Missing deviceid field");
+    }
+    const char* device_id = json_object_get_string(device_id_obj);
+
+    // Verify signature
+    json_object* signature_obj;
+    if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
+        return create_error_response(request_id, 400, "Missing signature field");
+    }
+
+    // Find device and validate signature
+    db_device_t device;
+    if (db_find_device(device_id, &device) != DB_SUCCESS) {
+        return create_error_response(request_id, 404, "Device not found");
+    }
+
+    if (verify_json_with_ecdsa(request, device.public_key) != 1) {
+        return create_error_response(request_id, 401, "Signature verification failed");
+    }
+
+    // Get message count
+    int count = 0;
+    db_error_t err = db_get_pending_messages_count(device_id, &count);
+    if (err != DB_SUCCESS) {
+        return create_error_response(request_id, 500, "Failed to retrieve message count");
+    }
+
+    // Build response with message array
+    json_object* messages_array = json_object_new_array();
+
+    // Retrieve all pending messages
+    for (int i = 0; i < count; i++) {
+        char sender_id[64] = {0};
+        char encrypted_message[4096] = {0};
+
+        // Get next message
+        err = db_get_pending_message(device_id, sender_id, encrypted_message);
+
+        if (err != DB_SUCCESS) {
+            // If error occurs, stop retrieving messages
+            if (err == DB_ERROR_NOT_FOUND) {
+                // No more messages, this is normal
+                break;
+            } else {
+                // Log the error but continue with the messages we have
+                fprintf(stderr, "Error retrieving message %d: %d\n", i, err);
+                continue;
+            }
+        }
+
+        // Add message to response array
+        json_object* message_obj = json_object_new_object();
+        json_object_object_add(message_obj, "sender_id", json_object_new_string(sender_id));
+        json_object_object_add(message_obj, "encrypted_message", json_object_new_string(encrypted_message));
+
+        json_object_array_add(messages_array, message_obj);
+    }
+
+    // Finalize response
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "messages", messages_array);
+    json_object_object_add(response_data, "count", json_object_new_int(json_object_array_length(messages_array)));
+
+    return create_response(request_id, "get_messages", response_data);
 }

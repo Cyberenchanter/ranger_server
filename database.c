@@ -523,3 +523,47 @@ db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* 
     else return DB_ERROR_QUERY;
     return DB_SUCCESS;
 }
+
+db_error_t db_get_prekey_count(const char* device_id, int* count) {
+    if (!device_id || !count) {
+        return DB_ERROR_UNKNOWN;
+    }
+
+    redisReply *reply = safe_redis_command("HGET device:%s pre_count", device_id);
+    if (!reply) {
+        return DB_ERROR_QUERY;
+    }
+
+    if (reply->type == REDIS_REPLY_NIL) {
+        freeReplyObject(reply);
+        *count = 0;
+        return DB_SUCCESS;
+    }
+
+    *count = atoi(reply->str);
+    freeReplyObject(reply);
+
+    return DB_SUCCESS;
+}
+
+db_error_t db_get_pending_messages_count(const char* device_id, int* count) {
+    if (!device_id || !count) {
+        return DB_ERROR_UNKNOWN;
+    }
+
+    redisReply *reply = safe_redis_command("HGET device:%s msg_count", device_id);
+    if (!reply) {
+        return DB_ERROR_QUERY;
+    }
+
+    if (reply->type == REDIS_REPLY_NIL) {
+        freeReplyObject(reply);
+        *count = 0;
+        return DB_SUCCESS;
+    }
+
+    *count = atoi(reply->str);
+    freeReplyObject(reply);
+
+    return DB_SUCCESS;
+}
