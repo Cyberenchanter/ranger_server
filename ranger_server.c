@@ -43,35 +43,19 @@ extern OSSL_provider_init_fn oqs_provider_init;
 /** \brief Name of the oqsprovider. */
 static const char *kOQSProviderName = "oqsprovider";
 
-// User database (simplified for demo)
-typedef struct {
-    char username[64];
-    char password_hash[65]; // SHA-256 hex string (64 chars + null)
-    time_t created_at;
-} User;
-
-typedef struct {
-    char device_id[64];
-    char public_key[2048];
-    char user_id[64];
-    time_t last_login;
-} Device;
-
 typedef struct {
     SSL* ssl;
     int client_fd;
 } Client_args;
-User users[100];
-Device devices[100];
-int user_count = 0;
-int device_count = 0;
-pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Forward declarations
 void* handle_protocol_client(void* arg);
 json_object* handle_protocol_status(SSL* ssl, json_object* request);
 json_object* handle_protocol_login(SSL* ssl, json_object* request);
 json_object* handle_protocol_register(SSL* ssl, json_object* request);
+json_object* handle_protocol_register_prekeys(SSL* ssl, json_object* request);
+json_object* handle_protocol_get_prekeys(SSL* ssl, json_object* request);
+json_object* handle_protocol_send_message(SSL* ssl, json_object* request);
 char* get_cert_fingerprint(X509* cert);
 void hash_password(const char* password, char* output);
 int verify_password(const char* password, const char* hash);
@@ -299,6 +283,132 @@ void error_exit(const char* message) {
     exit(EXIT_FAILURE);
 }
 
+/**
+ * Verify an ECDSA signature using a public key stored in memory
+ *
+ * @param data              Pointer to the data that was signed
+ * @param data_len          Length of the data
+ * @param signature_b64     Base64-encoded signature string
+ * @param public_key_pem    PEM-encoded public key as a C string (null-terminated)
+ *
+ * @return                  1 if signature valid, 0 if invalid, -1 on error
+ */
+int verify_ecdsa_signature(const char *data, size_t data_len,
+                           const char *signature_b64, const char *public_key_pem) {
+    int result = -1;
+    EVP_PKEY *pkey = NULL;
+    EVP_MD_CTX *md_ctx = NULL;
+    unsigned char *decoded_sig = NULL;
+    size_t decoded_sig_len = 0;
+    BIO *bio = NULL;
+
+    // Create BIO from memory
+    bio = BIO_new_mem_buf(public_key_pem, -1); // -1 means null-terminated
+    if (!bio) {
+        fprintf(stderr, "Error creating BIO: %s\n",
+                ERR_error_string(ERR_get_error(), NULL));
+        goto cleanup;
+    }
+
+    // Read public key from BIO
+    pkey = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
+    if (!pkey) {
+        fprintf(stderr, "Error reading public key: %s\n",
+                ERR_error_string(ERR_get_error(), NULL));
+        goto cleanup;
+    }
+
+    // Decode base64 signature
+    decoded_sig = OPENSSL_malloc(EVP_DECODE_LENGTH(strlen(signature_b64)));
+    if (!decoded_sig) {
+        fprintf(stderr, "Memory allocation error\n");
+        goto cleanup;
+    }
+
+    EVP_ENCODE_CTX *decode_ctx = EVP_ENCODE_CTX_new();
+    int decoded_len = 0, final_len = 0;
+
+    EVP_DecodeInit(decode_ctx);
+    EVP_DecodeUpdate(decode_ctx, decoded_sig, &decoded_len,
+                    (const unsigned char*)signature_b64, strlen(signature_b64));
+    EVP_DecodeFinal(decode_ctx, decoded_sig + decoded_len, &final_len);
+    EVP_ENCODE_CTX_free(decode_ctx);
+
+    decoded_sig_len = decoded_len + final_len;
+
+    // Create verification context
+    md_ctx = EVP_MD_CTX_new();
+    if (!md_ctx) {
+        fprintf(stderr, "Error creating verification context\n");
+        goto cleanup;
+    }
+
+    // Initialize verification
+    if (EVP_DigestVerifyInit(md_ctx, NULL, EVP_sha256(), NULL, pkey) != 1) {
+        fprintf(stderr, "Error initializing verification: %s\n",
+                ERR_error_string(ERR_get_error(), NULL));
+        goto cleanup;
+    }
+
+    // Update with data
+    if (EVP_DigestVerifyUpdate(md_ctx, data, data_len) != 1) {
+        fprintf(stderr, "Error updating verification: %s\n",
+                ERR_error_string(ERR_get_error(), NULL));
+        goto cleanup;
+    }
+
+    // Verify signature
+    int verify_result = EVP_DigestVerifyFinal(md_ctx, decoded_sig, decoded_sig_len);
+    if (verify_result == 1) {
+        // Signature is valid
+        result = 1;
+    } else if (verify_result == 0) {
+        // Signature is invalid
+        result = 0;
+    } else {
+        // Error during verification
+        fprintf(stderr, "Error verifying signature: %s\n",
+                ERR_error_string(ERR_get_error(), NULL));
+        result = -1;
+    }
+
+cleanup:
+    if (bio) BIO_free(bio);
+    if (pkey) EVP_PKEY_free(pkey);
+    if (md_ctx) EVP_MD_CTX_free(md_ctx);
+    if (decoded_sig) OPENSSL_free(decoded_sig);
+
+    return result;
+}
+
+// Example usage with your JSON verification
+int verify_json_with_ecdsa(json_object *request, const char *public_key_pem) {
+
+
+    json_object *signature_obj;
+    if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
+        return -1; // Missing signature field
+    }
+    const char *signature = json_object_get_string(signature_obj);
+    json_object *duplicate_obj = NULL;
+    // Create a deep copy
+    int rc = json_object_deep_copy(request, &duplicate_obj, NULL);
+    if (rc != 0 || duplicate_obj == NULL) {
+        // Error handling
+        fprintf(stderr, "Failed to create duplicate JSON object\n");
+        return -1;
+    }
+    json_object_object_del(duplicate_obj, "signature");
+    // Convert data to string
+    const char *verify_data = json_object_to_json_string_ext(duplicate_obj, JSON_C_TO_STRING_PLAIN);
+
+    // Verify signature
+    int result = verify_ecdsa_signature(verify_data, strlen(verify_data), signature, public_key_pem);
+
+    free(verify_data);
+    json_object_put(duplicate_obj);
+    return result;
+}
 json_object* read_protocol_message(SSL* ssl) {
     unsigned char length_buffer[4];
     int bytes_read = 0;
@@ -491,6 +601,12 @@ void* handle_protocol_client(void* arg) {
             response = handle_protocol_login(ssl, request);
         } else if (strcmp(operation, "register") == 0) {
             response = handle_protocol_register(ssl, request);
+        } else if (strcmp(operation, "register_prekeys") == 0) {
+            response = handle_protocol_register_prekeys(ssl, request);
+        } else if (strcmp(operation, "get_prekeys") == 0) {
+            response = handle_protocol_get_prekeys(ssl, request);
+        } else if (strcmp(operation, "send_message") == 0) {
+            response = handle_protocol_send_message(ssl, request);
         } else {
             // Unknown operation
             response = create_error_response(id, 400, "Unknown operation");
@@ -571,19 +687,15 @@ json_object* handle_protocol_login(SSL* ssl, json_object* request) {
 
     if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
         !json_object_object_get_ex(data_obj, "password", &password_obj) ||
-        !json_object_object_get_ex(data_obj, "deviceId", &device_id_obj)) {
+        !json_object_object_get_ex(data_obj, "deviceid", &device_id_obj) ||
+        !json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
         return create_error_response(request_id, 400, "Missing required data fields");
     }
 
     const char* username = json_object_get_string(username_obj);
     const char* password = json_object_get_string(password_obj);
     const char* device_id = json_object_get_string(device_id_obj);
-
-    // Check if public key is provided
-    const char* public_key = NULL;
-    if (json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
-        public_key = json_object_get_string(public_key_obj);
-    }
+    const char* public_key = json_object_get_string(public_key_obj);
 
     // Verify user credentials
     if (!db_verify_credentials(username, password)) {
@@ -609,6 +721,7 @@ json_object* handle_protocol_login(SSL* ssl, json_object* request) {
         }
 
         if (strcmp(device.user_id, username) != 0) {
+            db_reset_user_device(device.user_id);
             printf("Device %s ownership transferred to %s\n", device_id, username);
         }
 
@@ -642,24 +755,14 @@ json_object* handle_protocol_register(SSL* ssl, json_object* request) {
 
     json_object* username_obj;
     json_object* password_obj;
-    json_object* device_id_obj;
-    json_object* public_key_obj;
 
     if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
-        !json_object_object_get_ex(data_obj, "password", &password_obj) ||
-        !json_object_object_get_ex(data_obj, "deviceId", &device_id_obj)) {
+        !json_object_object_get_ex(data_obj, "password", &password_obj)) {
         return create_error_response(request_id, 400, "Missing required fields");
     }
 
     const char* username = json_object_get_string(username_obj);
     const char* password = json_object_get_string(password_obj);
-    const char* device_id = json_object_get_string(device_id_obj);
-
-    // Check if public key is provided
-    const char* public_key = NULL;
-    if (json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
-        public_key = json_object_get_string(public_key_obj);
-    }
 
     // Create user
     db_error_t err = db_create_user(username, password);
@@ -670,14 +773,7 @@ json_object* handle_protocol_register(SSL* ssl, json_object* request) {
         return create_error_response(request_id, 500, "Error creating user");
     }
 
-    // Register device
-    err = db_register_device(device_id, username, public_key);
-    if (err != DB_SUCCESS) {
-        return create_error_response(request_id, 500, "Error registering device");
-    }
-
     printf("User registered: %s\n", username);
-    printf("Device registered for %s: %.8s...\n", username, device_id);
 
     json_object* response_data = json_object_new_object();
     json_object_object_add(response_data, "success", json_object_new_boolean(1));
@@ -728,4 +824,196 @@ int verify_password(const char* password, const char* hash) {
     char password_hash[65];
     hash_password(password, password_hash);
     return strcmp(password_hash, hash) == 0;
+}
+
+json_object* handle_protocol_register_prekeys(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
+
+    json_object* device_id_obj;
+    if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
+        return create_error_response(request_id, 400, "Missing deviceid field");
+    }
+    // Extract data fields
+    json_object* data_obj;
+    if (!json_object_object_get_ex(request, "data", &data_obj)) {
+        return create_error_response(request_id, 400, "Missing data field");
+    }
+
+    json_object* signature_obj;
+    if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
+        return create_error_response(request_id, 400, "Missing signature field");
+    }
+    json_object* prekeys_obj;
+
+    if (!json_object_object_get_ex(data_obj, "preKeys", &prekeys_obj)) {
+        return create_error_response(request_id, 400, "Missing required data fields");
+    }
+    if (json_object_get_type(prekeys_obj) != json_type_array) {
+        return create_error_response(request_id, 400, "preKeys must be an array");
+    }
+    const char* device_id = json_object_get_string(device_id_obj);
+    db_device_t device;
+    if (db_find_device(device_id, &device) != DB_SUCCESS) {
+        return create_error_response(request_id, 400, "db_find_device error");
+    }
+    if (verify_json_with_ecdsa(request, device.public_key) != 1) {
+        return create_error_response(request_id, 400, "Signature verification failed");
+    }
+    // Process each prekey
+    int prekey_count = json_object_array_length(prekeys_obj);
+    int stored_count = 0;
+
+    for (int i = 0; i < prekey_count; i++) {
+        json_object* prekey_obj = json_object_array_get_idx(prekeys_obj, i);
+
+        json_object* pre_key_obj;
+
+        if (!json_object_object_get_ex(prekey_obj, "prekey", &pre_key_obj)) {
+            continue;  // Skip invalid prekey
+        }
+
+        const char* prekey = json_object_get_string(pre_key_obj);
+
+        // Store prekey in database
+        db_error_t err = db_store_prekey(device_id, prekey);
+        if (err == DB_SUCCESS) {
+            stored_count++;
+        }
+    }
+
+    // Build response
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "success", json_object_new_boolean(1));
+    json_object_object_add(response_data, "storedCount", json_object_new_int(stored_count));
+    json_object_object_add(response_data, "totalCount", json_object_new_int(prekey_count));
+
+    return create_response(request_id, "register_prekeys", response_data);
+}
+
+json_object* handle_protocol_get_prekeys(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
+    json_object* device_id_obj;
+    if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
+        return create_error_response(request_id, 400, "Missing deviceid field");
+    }
+    // Extract data fields
+    json_object* data_obj;
+    if (!json_object_object_get_ex(request, "data", &data_obj)) {
+        return create_error_response(request_id, 400, "Missing data field");
+    }
+
+    json_object* signature_obj;
+    if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
+        return create_error_response(request_id, 400, "Missing signature field");
+    }
+
+    json_object* user_id_obj;
+    if (!json_object_object_get_ex(data_obj, "userId", &user_id_obj)) {
+        return create_error_response(request_id, 400, "Missing userId field");
+    }
+
+    const char* device_id = json_object_get_string(device_id_obj);
+    db_device_t device;
+    if (db_find_device(device_id, &device) != DB_SUCCESS) {
+        return create_error_response(request_id, 400, "db_find_device error");
+    }
+    if (verify_json_with_ecdsa(request, device.public_key) != 1) {
+        return create_error_response(request_id, 400, "Signature verification failed");
+    }
+
+    const char* user_id = json_object_get_string(user_id_obj);
+    char device_ids[1][64];
+    int device_count = 0;
+    if (db_get_user_devices(user_id, device_ids, 1, &device_count) != DB_SUCCESS) {
+        return create_error_response(request_id, 400, "db_get_user_devices error");
+    }
+    json_object* prekeys_array = json_object_new_array();
+
+    // Iterate through each device and get its prekey
+    for (int i = 0; i < device_count; i++) {
+        char prekey[2048]; // Assuming the prekey size matches public_key in db_prekey_t
+
+        // Get an unused prekey for the device
+        if (db_find_device(device_ids[i], &device) != DB_SUCCESS) {
+            return create_error_response(request_id, 400, "db_find_device error");
+        }
+        if (db_get_prekey(device_ids[i], prekey) != DB_SUCCESS) {
+            return create_error_response(request_id, 400, strcat("Failed to get prekey for device ", device_ids[i]));
+        }
+
+        // Create a JSON object for this device's prekey
+        json_object* prekey_obj = json_object_new_object();
+
+        // Add device_id and prekey to the object
+        json_object_object_add(prekey_obj, "deviceid", json_object_new_string(device_ids[i]));
+        json_object_object_add(prekey_obj, "identitykey", json_object_new_string(device.public_key));
+        json_object_object_add(prekey_obj, "prekey", json_object_new_string(prekey));
+
+        // Add this object to the prekeys array
+        json_object_array_add(prekeys_array, prekey_obj);
+    }
+    // Build response
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "userId", json_object_new_string(user_id));
+    json_object_object_add(response_data, "keys", prekeys_array);
+
+    return create_response(request_id, "get_prekeys", response_data);
+}
+
+json_object* handle_protocol_send_message(SSL* ssl, json_object* request) {
+    json_object* id_obj;
+    if (!json_object_object_get_ex(request, "id", &id_obj)) {
+        return create_error_response("0", 400, "Missing request ID");
+    }
+    const char* request_id = json_object_get_string(id_obj);
+
+    // Extract data fields
+    json_object* data_obj;
+    if (!json_object_object_get_ex(request, "data", &data_obj)) {
+        return create_error_response(request_id, 400, "Missing data field");
+    }
+    json_object* signature_obj;
+    if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
+        return create_error_response(request_id, 400, "Missing signature field");
+    }
+    json_object* device_id_obj;
+    if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
+        return create_error_response(request_id, 400, "Missing deviceid field");
+    }
+    const char* device_id = json_object_get_string(device_id_obj);
+    db_device_t device;
+    if (db_find_device(device_id, &device) != DB_SUCCESS) {
+        return create_error_response(request_id, 400, "db_find_device error");
+    }
+    if (verify_json_with_ecdsa(request, device.public_key) != 1) {
+        return create_error_response(request_id, 400, "Signature verification failed");
+    }
+    json_object* recipient_id_obj;
+    json_object* encrypted_message_obj;
+
+    if (!json_object_object_get_ex(data_obj, "recipientId", &recipient_id_obj) ||
+        !json_object_object_get_ex(data_obj, "encryptedMessage", &encrypted_message_obj)) {
+        return create_error_response(request_id, 400, "Missing required data fields");
+    }
+    const char* recipient_id = json_object_get_string(recipient_id_obj);
+    const char* encrypted_message = json_object_get_string(encrypted_message_obj);
+    // Store message in database
+    db_error_t err = db_store_message(device_id, recipient_id, encrypted_message);
+
+    if (err != DB_SUCCESS) {
+        return create_error_response(request_id, 500, "Failed to store message");
+    }
+
+    json_object* response_data = json_object_new_object();
+    json_object_object_add(response_data, "success", json_object_new_boolean(1));
+
+    return create_response(request_id, "send_message", response_data);
 }

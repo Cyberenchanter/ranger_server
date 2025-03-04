@@ -37,6 +37,17 @@ typedef struct {
 } db_device_t;
 
 /**
+ * Message structure
+ */
+typedef struct {
+    char message_id[64];
+    char sender_id[64];
+    char recipient_id[64];
+    char encrypted_message[4096];  // Base64 encoded encrypted message
+    time_t timestamp;
+    int is_delivered;
+} db_message_t;
+/**
  * Initialize the database connection
  * 
  * @param host The database host (e.g., "127.0.0.1")
@@ -76,6 +87,23 @@ db_error_t db_find_user(const char* username, db_user_t* user);
  */
 bool db_verify_credentials(const char* username, const char* password);
 
+/**
+ * Get all devices belonging to a user
+ *
+ * @param username The username
+ * @param device_ids Array to store device IDs (should be pre-allocated)
+ * @param max_devices Maximum number of devices to retrieve
+ * @param count Pointer to store the actual number of devices retrieved
+ * @return error code (DB_SUCCESS if successful)
+ */
+db_error_t db_get_user_devices(const char* username, char device_ids[][64], int max_devices, int* count);
+
+/**
+ * Clears all devices for a user
+ * @param username The username
+ * @return error code (DB_SUCCESS if successful)
+ */
+db_error_t db_reset_user_device(const char* username);
 /**
  * Create a new user
  * 
@@ -121,4 +149,30 @@ db_error_t db_register_device(const char* device_id, const char* username, const
  */
 const char* db_get_last_error(void);
 
+// Add these function prototypes
+/**
+ * Store a PreKey for a device
+ */
+db_error_t db_store_prekey(const char* device_id, const char* public_key);
+
+
+/**
+ * Get an unused PreKey for a device
+ */
+db_error_t db_get_prekey(const char* device_id, char* prekey);
+
+/**
+ * Store a message
+ */
+db_error_t db_store_message(const char* sender_id, const char* recipient_id, const char* encrypted_message);
+
+/**
+ * Mark a message as delivered
+ */
+db_error_t db_mark_message_delivered(const char* message_id);
+
+/**
+ * Get pending messages for a user
+ */
+db_error_t db_get_pending_messages(const char* user_id, db_message_t** messages, int* count);
 #endif /* DATABASE_H */
