@@ -18,6 +18,7 @@
 #include <openssl/bio.h>
 #include <openssl/sha.h>
 #include <openssl/crypto.h>
+#include <openssl/provider.h>
 #include <json-c/json.h>  // Required for JSON handling
 
 // Server settings
@@ -35,6 +36,12 @@
 #define REDIS_HOST "127.0.0.1"
 #define REDIS_PORT 6379
 #define REDIS_PASSWORD NULL
+
+/** \brief The initialization function of oqsprovider. */
+extern OSSL_provider_init_fn oqs_provider_init;
+
+/** \brief Name of the oqsprovider. */
+static const char *kOQSProviderName = "oqsprovider";
 
 // User database (simplified for demo)
 typedef struct {
@@ -73,7 +80,47 @@ void cleanup_server(void);
 void error_exit(const char* message);
 
 // Global SSL context
+OSSL_LIB_CTX *lib_ctx;
 SSL_CTX* ssl_ctx;
+
+static int load_oqs_provider(OSSL_LIB_CTX *libctx)
+{
+    OSSL_PROVIDER *provider;
+    int ret;
+
+    ret = OSSL_PROVIDER_available(libctx, kOQSProviderName);
+    if (ret != 0) {
+        fprintf(stderr,
+                "`OSSL_PROVIDER_available` returned %i, but 0 was expected\n",
+                ret);
+        return -1;
+    }
+
+    ret = OSSL_PROVIDER_add_builtin(libctx, kOQSProviderName,
+                                    oqs_provider_init);
+    if (ret != 1) {
+        fprintf(stderr,
+                "`OSSL_PROVIDER_add_builtin` failed with returned code %i\n",
+                ret);
+        return -1;
+    }
+
+    provider = OSSL_PROVIDER_load(libctx, kOQSProviderName);
+    if (provider == NULL) {
+        fputs("`OSSL_PROVIDER_load` failed\n", stderr);
+        return -1;
+    }
+
+    ret = OSSL_PROVIDER_available(libctx, kOQSProviderName);
+    if (ret != 1) {
+        fprintf(stderr,
+                "`OSSL_PROVIDER_available` returned %i, but 0 was expected\n",
+                ret);
+        return -1;
+    }
+
+    return 0;
+}
 
 int main(int argc, char** argv) {
     int server_fd, client_fd;
@@ -168,17 +215,28 @@ int main(int argc, char** argv) {
 }
 void init_server(void) {
     // Initialize OpenSSL
-    SSL_library_init();
-    OpenSSL_add_all_algorithms();
-    SSL_load_error_strings();
-    ERR_load_crypto_strings();
+    lib_ctx = OSSL_LIB_CTX_new();
+    if (lib_ctx == NULL) {
+        error_exit("OSSL_LIB_CTX_new` failed. Cannot initialize OpenSSL.");
+    }
+
+    if (load_oqs_provider(lib_ctx) != 0) {
+        error_exit("`load_oqs_provider` failed. Dumping OpenSSL error queue.");
+    }
+    // SSL_library_init();
+    // OpenSSL_add_all_algorithms();
+    // SSL_load_error_strings();
+    // ERR_load_crypto_strings();
 
     // Create SSL context - TLS only
-    ssl_ctx = SSL_CTX_new(TLS_server_method());
+    ssl_ctx = SSL_CTX_new_ex(lib_ctx,NULL,TLS_server_method());
     if (!ssl_ctx) {
         error_exit("Error creating SSL context");
     }
 
+    if (SSL_CTX_set1_groups_list(ssl_ctx, "p384_mlkem768") != 1) {
+        error_exit("Error setting groups list for key exchange");
+    }
     // Set OpenSSL options
     SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 |
                          SSL_OP_NO_TLSv1_1 | SSL_OP_NO_TLSv1_2);
@@ -203,6 +261,7 @@ void init_server(void) {
     }
 
     // Set cipher list (TLS 1.3 ciphers)
+
     if (!SSL_CTX_set_ciphersuites(ssl_ctx, "TLS_AES_256_GCM_SHA384")) {
         error_exit("Error setting cipher suites");
     }
