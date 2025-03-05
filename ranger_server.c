@@ -1016,6 +1016,10 @@ json_object* handle_protocol_send_message(SSL* ssl, json_object* request) {
     if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
         return create_error_response(request_id, 901, "Missing deviceid field");
     }
+    json_object* target_device_id_obj;
+    if (!json_object_object_get_ex(request, "targetdeviceid", &target_device_id_obj)) {
+        return create_error_response(request_id, 901, "Missing targetdeviceid field");
+    }
     const char* device_id = json_object_get_string(device_id_obj);
     db_device_t device;
     if (db_find_device(device_id, &device) != DB_SUCCESS) {
@@ -1024,17 +1028,10 @@ json_object* handle_protocol_send_message(SSL* ssl, json_object* request) {
     if (verify_json_with_ecdsa(request, device.public_key) != 1) {
         return create_error_response(request_id, 400, "Signature verification failed");
     }
-    json_object* recipient_id_obj;
-    json_object* encrypted_message_obj;
-
-    if (!json_object_object_get_ex(data_obj, "recipientId", &recipient_id_obj) ||
-        !json_object_object_get_ex(data_obj, "encryptedMessage", &encrypted_message_obj)) {
-        return create_error_response(request_id, 400, "Missing required data fields");
-    }
-    const char* recipient_id = json_object_get_string(recipient_id_obj);
-    const char* encrypted_message = json_object_get_string(encrypted_message_obj);
+    const char* target_device_id = json_object_get_string(target_device_id_obj);
+    const char* data_str = json_object_to_json_string_ext(data_obj, JSON_C_TO_STRING_PLAIN);
     // Store message in database
-    db_error_t err = db_store_message(device_id, recipient_id, encrypted_message);
+    db_error_t err = db_store_message(device_id, device.user_id, target_device_id, data_str);
 
     if (err != DB_SUCCESS) {
         return create_error_response(request_id, 500, "Failed to store message");
@@ -1134,10 +1131,11 @@ json_object* handle_protocol_get_messages(SSL* ssl, json_object* request) {
     // Retrieve all pending messages
     for (int i = 0; i < count; i++) {
         char sender_id[64] = {0};
-        char encrypted_message[4096] = {0};
+        char sender_user_id[64] = {0};
+        char message[4096] = {0};
 
         // Get next message
-        err = db_get_pending_message(device_id, sender_id, encrypted_message);
+        err = db_get_pending_message(device_id, sender_id, sender_user_id, message);
 
         if (err != DB_SUCCESS) {
             // If error occurs, stop retrieving messages
@@ -1154,7 +1152,8 @@ json_object* handle_protocol_get_messages(SSL* ssl, json_object* request) {
         // Add message to response array
         json_object* message_obj = json_object_new_object();
         json_object_object_add(message_obj, "sender_id", json_object_new_string(sender_id));
-        json_object_object_add(message_obj, "encrypted_message", json_object_new_string(encrypted_message));
+        json_object_object_add(message_obj, "sender_user_id", json_object_new_string(sender_user_id));
+        json_object_object_add(message_obj, "data", json_tokener_parse(message));
 
         json_object_array_add(messages_array, message_obj);
     }

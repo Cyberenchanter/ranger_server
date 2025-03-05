@@ -471,7 +471,7 @@ db_error_t db_get_prekey(const char* device_id, char* prekey) {
     return DB_SUCCESS;
 }
 
-db_error_t db_store_message(const char* sender_id, const char* recipient_id, const char* encrypted_message) {
+db_error_t db_store_message(const char* sender_id, const char* sender_user_id, const char* recipient_id, const char* messagebody) {
     redisReply *reply = safe_redis_command("HGET device:%s msg_count", recipient_id);
     if (!reply) {
         return DB_ERROR_QUERY;
@@ -479,7 +479,7 @@ db_error_t db_store_message(const char* sender_id, const char* recipient_id, con
     int msg_id = atoi(reply->str) + 1;
     freeReplyObject(reply);
     // Store message in Redis
-    reply = safe_redis_command("HSET msg:%s:%d sender %s msg %s", recipient_id, msg_id, sender_id, encrypted_message);
+    reply = safe_redis_command("HSET msg:%s:%d sender %s sender_username %s msg %s", recipient_id, msg_id, sender_id, sender_user_id, messagebody);
     if (!reply) {
         return DB_ERROR_QUERY;
     }
@@ -492,7 +492,7 @@ db_error_t db_store_message(const char* sender_id, const char* recipient_id, con
     return DB_SUCCESS;
 }
 
-db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* encrypted_message) {
+db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* sender_user_id, char* messagebody) {
     redisReply *reply = safe_redis_command("HGET device:%s msg_count", device_id);
     if (!reply) {
         return DB_ERROR_QUERY;
@@ -509,11 +509,17 @@ db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* 
     }
     strncpy(sender_id, reply->str, strlen(reply->str));
     freeReplyObject(reply);
+    reply = safe_redis_command("HGET msg:%s:%d sender_user_id", device_id, msg_id);
+    if (!reply) {
+        return DB_ERROR_QUERY;
+    }
+    strncpy(sender_user_id, reply->str, strlen(reply->str));
+    freeReplyObject(reply);
     reply = safe_redis_command("HGET msg:%s:%d msg", device_id, msg_id);
     if (!reply) {
         return DB_ERROR_QUERY;
     }
-    strncpy(encrypted_message, reply->str, strlen(reply->str));
+    strncpy(messagebody, reply->str, strlen(reply->str));
     freeReplyObject(reply);
     reply = safe_redis_command("HSET device:%s msg_count %d", device_id, msg_id - 1);
     if (reply) freeReplyObject(reply);

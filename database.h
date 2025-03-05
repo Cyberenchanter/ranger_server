@@ -171,11 +171,12 @@ db_error_t db_get_prekey(const char* device_id, char* prekey);
  * Store a message
  *
  * @param sender_id The sender device ID
+ * @param sender_user_id The sender user ID verified by the server
  * @param recipient_id The recipient device ID
- * @param encrypted_message The encrypted message
+ * @param messagebody The request data
  * @return error code (DB_SUCCESS if successful)
  */
-db_error_t db_store_message(const char* sender_id, const char* recipient_id, const char* encrypted_message);
+db_error_t db_store_message(const char* sender_id, const char* sender_user_id, const char* recipient_id, const char* messagebody);
 
 /**
  * Get the count of pending messages for a device
@@ -191,9 +192,10 @@ db_error_t db_get_pending_messages_count(const char* device_id, int* count);
  *
  * @param device_id The device ID
  * @param sender_id Buffer to store the sender ID (must be pre-allocated)
- * @param encrypted_message Buffer to store the encrypted message (must be pre-allocated)
+ * @param sender_user_id Buffer to store the sender username ID (must be pre-allocated)
+ * @param messagebody Buffer to store the message body (must be pre-allocated)
  * @return error code (DB_SUCCESS if successful)
  */
-db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* encrypted_message);
+db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* sender_user_id, char* messagebody);
 
 #endif /* DATABASE_H */
