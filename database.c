@@ -433,7 +433,7 @@ db_error_t db_store_prekey(const char* device_id, const char* prekey) {
     freeReplyObject(reply);
 
     // Add to device's prekeys set
-    reply = safe_redis_command("HSET device:%s pre_count %s", device_id, key_id);
+    reply = safe_redis_command("HSET device:%s pre_count %d", device_id, key_id);
     if (reply) freeReplyObject(reply);
 
     return DB_SUCCESS;
@@ -462,7 +462,7 @@ db_error_t db_get_prekey(const char* device_id, char* prekey) {
     strncpy(prekey, reply->str, len);
     prekey[len] = '\0';
     freeReplyObject(reply);
-    reply = safe_redis_command("HSET device:%s pre_count %s", device_id, key_id - 1);
+    reply = safe_redis_command("HSET device:%s pre_count %d", device_id, key_id - 1);
     if (reply) freeReplyObject(reply);
     else return DB_ERROR_QUERY;
     reply = safe_redis_command("DEL prekey:%s:%d", device_id, key_id);
@@ -486,7 +486,7 @@ db_error_t db_store_message(const char* sender_id, const char* recipient_id, con
     freeReplyObject(reply);
 
     // Add to device's prekeys set
-    reply = safe_redis_command("HSET device:%s msg_count %s", recipient_id, msg_id);
+    reply = safe_redis_command("HSET device:%s msg_count %d", recipient_id, msg_id);
     if (reply) freeReplyObject(reply);
 
     return DB_SUCCESS;
@@ -515,7 +515,7 @@ db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* 
     }
     strncpy(encrypted_message, reply->str, strlen(reply->str));
     freeReplyObject(reply);
-    reply = safe_redis_command("HSET device:%s msg_count %s", device_id, msg_id - 1);
+    reply = safe_redis_command("HSET device:%s msg_count %d", device_id, msg_id - 1);
     if (reply) freeReplyObject(reply);
     else return DB_ERROR_QUERY;
     reply = safe_redis_command("DEL msg:%s:%d", device_id, msg_id);
