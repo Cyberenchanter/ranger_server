@@ -509,7 +509,7 @@ db_error_t db_get_pending_message(const char* device_id, char* sender_id, char* 
     }
     strncpy(sender_id, reply->str, strlen(reply->str));
     freeReplyObject(reply);
-    reply = safe_redis_command("HGET msg:%s:%d sender_user_id", device_id, msg_id);
+    reply = safe_redis_command("HGET msg:%s:%d sender_username", device_id, msg_id);
     if (!reply) {
         return DB_ERROR_QUERY;
     }
