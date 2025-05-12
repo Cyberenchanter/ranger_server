@@ -32,11 +32,11 @@ typedef struct {
  */
 typedef struct {
     char device_id[64];
-    char public_key[2048];
+    char public_key[4096];      // Classical ECDSA public key
+    char pq_public_key[8192];   // Post-quantum ML-DSA public key
     char user_id[64];
     time_t last_login;
 } db_device_t;
-
 /**
  * Initialize the database connection
  *
@@ -121,7 +121,7 @@ db_error_t db_find_device(const char* device_id, db_device_t* device);
  * @param public_key The public key (can be NULL)
  * @return error code (DB_SUCCESS if device was updated)
  */
-db_error_t db_update_device_login(const char* device_id, const char* username, const char* public_key);
+db_error_t db_update_device_login(const char* device_id, const char* username, const char* public_key, const char* pq_public_key);
 
 /**
  * Register a new device
@@ -131,7 +131,7 @@ db_error_t db_update_device_login(const char* device_id, const char* username, c
  * @param public_key The public key (can be NULL)
  * @return error code (DB_SUCCESS if device was registered)
  */
-db_error_t db_register_device(const char* device_id, const char* username, const char* public_key);
+db_error_t db_register_device(const char* device_id, const char* username, const char* public_key, const char* pq_public_key);
 
 /**
  * Get the last database error message
@@ -165,7 +165,17 @@ db_error_t db_get_prekey_count(const char* device_id, int* count);
  * @param prekey Buffer to store the prekey (must be pre-allocated)
  * @return error code (DB_SUCCESS if successful)
  */
-db_error_t db_get_prekey(const char* device_id, char* prekey);
+db_error_t db_get_prekey(const char* device_id, const char* key_type, char* prekey);
+
+/**
+ * Store a PreKey with a specific type
+ *
+ * @param device_id The device ID
+ * @param prekey The pre-key to store
+ * @param key_type The type of key (e.g., "sprekey", "pqsprekey", etc.)
+ * @return error code (DB_SUCCESS if successful)
+ */
+db_error_t db_store_prekey_with_type(const char* device_id, const char* prekey, const char* key_type);
 
 /**
  * Store a message

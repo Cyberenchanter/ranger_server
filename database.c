@@ -216,6 +216,8 @@ db_error_t db_find_device(const char* device_id, db_device_t* device) {
             strncpy(device->user_id, value, sizeof(device->user_id) - 1);
         } else if (strcmp(field, "public_key") == 0) {
             strncpy(device->public_key, value, sizeof(device->public_key) - 1);
+        } else if (strcmp(field, "pq_public_key") == 0) {
+            strncpy(device->pq_public_key, value, sizeof(device->pq_public_key) - 1);
         } else if (strcmp(field, "last_login") == 0) {
             device->last_login = atol(value);
         }
@@ -269,26 +271,27 @@ db_error_t db_get_user_devices(const char* username, char device_ids[][64], int 
     return DB_SUCCESS;
 }
 // Update device login information
-db_error_t db_update_device_login(const char* device_id, const char* username, const char* public_key) {
+db_error_t db_update_device_login(const char* device_id, const char* username,
+                                  const char* public_key, const char* pq_public_key) {
     if (!device_id || !username) {
         return DB_ERROR_UNKNOWN;
     }
-    
+
     // Get current time
     time_t now = time(NULL);
     char login_time[32];
     snprintf(login_time, sizeof(login_time), "%ld", now);
-    
+
     // Update device info
     redisReply *reply = safe_redis_command(
         "HMSET device:%s user_id %s last_login %s",
         device_id, username, login_time);
-        
+
     if (!reply) {
         return DB_ERROR_QUERY;
     }
     freeReplyObject(reply);
-    
+
     // Update public key if changed
     reply = safe_redis_command("HGET device:%s public_key", device_id);
     if (!reply) {
@@ -298,46 +301,62 @@ db_error_t db_update_device_login(const char* device_id, const char* username, c
         freeReplyObject(reply);
         return DB_ERROR_QUERY;
     }
-    char* previous_pubkey = reply->str;
-    if (strcmp(previous_pubkey, public_key) != 0) {
+
+    if (public_key && strcmp(reply->str, public_key) != 0) {
         freeReplyObject(reply);
         reply = safe_redis_command(
             "HSET device:%s public_key %s",
             device_id, public_key);
-        if (reply) freeReplyObject(reply);
-        reply = safe_redis_command("HSET device:%s pre_count 0", device_id);
-        if (reply) freeReplyObject(reply);
-        reply = safe_redis_command("HSET device:%s msg_count 0", device_id);
-        if (reply) freeReplyObject(reply);
     }
     if (reply) freeReplyObject(reply);
-    // Ensure device is in user's devices set
-    // for now we only allow one device per user
-    if (db_reset_user_device(username)!= DB_SUCCESS) {
+
+    // Update PQ public key if changed
+    reply = safe_redis_command("HGET device:%s pq_public_key", device_id);
+    if (!reply) {
         return DB_ERROR_QUERY;
     }
+
+    if (pq_public_key && (reply->type == REDIS_REPLY_NIL ||
+        (reply->type == REDIS_REPLY_STRING && strcmp(reply->str, pq_public_key) != 0))) {
+        freeReplyObject(reply);
+        reply = safe_redis_command(
+            "HSET device:%s pq_public_key %s",
+            device_id, pq_public_key);
+    }
+    if (reply) freeReplyObject(reply);
+
+    // Ensure device is in user's devices set
+    // for now we only allow one device per user
+    if (db_reset_user_device(username) != DB_SUCCESS) {
+        return DB_ERROR_QUERY;
+    }
+
     reply = safe_redis_command("SADD user:%s:devices %s", username, device_id);
     if (reply) freeReplyObject(reply);
-    
+
     return DB_SUCCESS;
 }
 
 // Register a new device
-db_error_t db_register_device(const char* device_id, const char* username, const char* public_key) {
+db_error_t db_register_device(const char* device_id, const char* username,
+                             const char* public_key, const char* pq_public_key) {
     if (!device_id || !username) {
         return DB_ERROR_UNKNOWN;
     }
-    
+
     // Get current time
     time_t now = time(NULL);
     char created_at[32];
     snprintf(created_at, sizeof(created_at), "%ld", now);
-    
+
     // Save device to Redis
     redisReply *reply = safe_redis_command(
-        "HMSET device:%s user_id %s public_key %s last_login %s pre_count 0 msg_count 0",
-        device_id, username, public_key ? public_key : "", created_at);
-    
+        "HMSET device:%s user_id %s public_key %s pq_public_key %s last_login %s pre_count 0 msg_count 0",
+        device_id, username,
+        public_key ? public_key : "",
+        pq_public_key ? pq_public_key : "",
+        created_at);
+
     if (!reply) {
         return DB_ERROR_QUERY;
     }
@@ -348,7 +367,7 @@ db_error_t db_register_device(const char* device_id, const char* username, const
     if (reply) freeReplyObject(reply);
 
     // Add to user's devices set
-    if (db_reset_user_device(username)!= DB_SUCCESS) {
+    if (db_reset_user_device(username) != DB_SUCCESS) {
         return DB_ERROR_QUERY;
     }
     reply = safe_redis_command("SADD user:%s:devices %s", username, device_id);
@@ -439,35 +458,68 @@ db_error_t db_store_prekey(const char* device_id, const char* prekey) {
     return DB_SUCCESS;
 }
 
-db_error_t db_get_prekey(const char* device_id, char* prekey) {
-    if (!device_id || !prekey) {
+db_error_t db_store_prekey_with_type(const char* device_id, const char* prekey, const char* key_type) {
+    if (!device_id || !prekey || !key_type) {
         return DB_ERROR_UNKNOWN;
     }
+    redisReply *reply = NULL;
+    if (key_type == "sprekey"){
+        //clear the old prekey
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, "sprekey");
+        if (reply) freeReplyObject(reply);
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, "sprekey_sig");
+        if (reply) freeReplyObject(reply);
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, "sprekey_pqsig");
+        if (reply) freeReplyObject(reply);
+    }
+    if (key_type == "pqsprekey"){
+        //clear the old prekey
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, "pqsprekey");
+        if (reply) freeReplyObject(reply);
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, "pqsprekey_sig");
+        if (reply) freeReplyObject(reply);
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, "pqsprekey_pqsig");
+        if (reply) freeReplyObject(reply);
+    }
+    // Store prekey in Redis with the specified type
+    reply = safe_redis_command(
+        "HSET prekeys:%s %s %s",
+        device_id, key_type, prekey);
 
-    redisReply *reply = safe_redis_command("HGET device:%s pre_count", device_id);
     if (!reply) {
         return DB_ERROR_QUERY;
     }
-    int key_id = atoi(reply->str);
     freeReplyObject(reply);
-    if (key_id < 1) {
-        return DB_ERROR_NOT_FOUND;
+
+    return DB_SUCCESS;
+}
+db_error_t db_get_prekey(const char* device_id, const char* key_type, char* prekey) {
+    if (!device_id || !key_type || !prekey) {
+        return DB_ERROR_UNKNOWN;
     }
-    reply = safe_redis_command("HGET prekey:%s:%d prekey", device_id, key_id);
+
+    redisReply *reply = safe_redis_command("HGET prekeys:%s %s", device_id, key_type);
+    if (!reply) {
+        return DB_ERROR_QUERY;
+    }
+
     if (reply->type == REDIS_REPLY_NIL) {
         freeReplyObject(reply);
+        prekey[0] = '\0';  // Empty string if not found
         return DB_ERROR_NOT_FOUND;
     }
+
     int len = strlen(reply->str);
     strncpy(prekey, reply->str, len);
     prekey[len] = '\0';
     freeReplyObject(reply);
-    reply = safe_redis_command("HSET device:%s pre_count %d", device_id, key_id - 1);
-    if (reply) freeReplyObject(reply);
-    else return DB_ERROR_QUERY;
-    reply = safe_redis_command("DEL prekey:%s:%d", device_id, key_id);
-    if (reply) freeReplyObject(reply);
-    else return DB_ERROR_QUERY;
+
+    // Mark the key as used if it's a one-time key
+    if (strcmp(key_type, "oprekey") == 0 || strcmp(key_type, "pqoprekey") == 0) {
+        reply = safe_redis_command("HDEL prekeys:%s %s", device_id, key_type);
+        if (reply) freeReplyObject(reply);
+    }
+
     return DB_SUCCESS;
 }
 

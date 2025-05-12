@@ -31,7 +31,7 @@
 #define KEY_FILE "server.key"
 #endif
 #define MAX_CLIENTS 10
-#define BUFFER_SIZE 4096
+#define BUFFER_SIZE 8192
 
 #define REDIS_HOST "127.0.0.1"
 #define REDIS_PORT 6379
@@ -715,11 +715,13 @@ json_object* handle_protocol_login(Client_args* args, json_object* request) {
     json_object* password_obj;
     json_object* device_id_obj;
     json_object* public_key_obj;
+    json_object* pq_public_key_obj;
 
     if (!json_object_object_get_ex(data_obj, "username", &username_obj) ||
         !json_object_object_get_ex(data_obj, "password", &password_obj) ||
         !json_object_object_get_ex(data_obj, "deviceid", &device_id_obj) ||
-        !json_object_object_get_ex(data_obj, "publicKey", &public_key_obj)) {
+        !json_object_object_get_ex(data_obj, "publicKey", &public_key_obj) ||
+        !json_object_object_get_ex(data_obj, "pqPublicKey", &pq_public_key_obj)) {
         return create_error_response(request_id, 400, "Missing required data fields");
     }
 
@@ -727,6 +729,7 @@ json_object* handle_protocol_login(Client_args* args, json_object* request) {
     const char* password = json_object_get_string(password_obj);
     const char* device_id = json_object_get_string(device_id_obj);
     const char* public_key = json_object_get_string(public_key_obj);
+    const char* pq_public_key = json_object_get_string(pq_public_key_obj);
 
     if (strlen(username) > maxUsernameLen) {
         return create_error_response(request_id, 500, "Invalid username length");
@@ -745,14 +748,14 @@ json_object* handle_protocol_login(Client_args* args, json_object* request) {
 
     if (err == DB_ERROR_NOT_FOUND) {
         // Register new device
-        err = db_register_device(device_id, username, public_key);
+        err = db_register_device(device_id, username, public_key, pq_public_key);
         if (err != DB_SUCCESS) {
             return create_error_response(request_id, 500, "Error registering device");
         }
         printf("New device registered for %s: %.8s...\n", username, device_id);
     } else if (err == DB_SUCCESS) {
         // Update existing device
-        err = db_update_device_login(device_id, username, public_key);
+        err = db_update_device_login(device_id, username, public_key, pq_public_key);
         if (err != DB_SUCCESS) {
             return create_error_response(request_id, 500, "Error updating device");
         }
@@ -762,8 +765,8 @@ json_object* handle_protocol_login(Client_args* args, json_object* request) {
             printf("Device %s ownership transferred to %s\n", device_id, username);
         }
 
-        if (public_key) {
-            printf("Updated public key for device: %.8s...\n", device_id);
+        if (public_key || pq_public_key) {
+            printf("Updated public keys for device: %.8s...\n", device_id);
         }
     } else {
         // Database error
@@ -775,9 +778,9 @@ json_object* handle_protocol_login(Client_args* args, json_object* request) {
     json_object_object_add(response_data, "username", json_object_new_string(username));
     strcpy(args->username, username);
     strcpy(args->deviceID, device_id);
+
     return create_response(request_id, "login", response_data);
 }
-
 json_object* handle_protocol_register(Client_args* args, json_object* request) {
     json_object* id_obj;
     if (!json_object_object_get_ex(request, "id", &id_obj)) {
@@ -881,12 +884,7 @@ json_object* handle_protocol_register_prekeys(Client_args* args, json_object* re
         return create_error_response(request_id, 903, "Missing data field");
     }
 
-    // json_object* signature_obj;
-    // if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
-    //     return create_error_response(request_id, 902, "Missing signature field");
-    // }
     json_object* prekeys_obj;
-
     if (!json_object_object_get_ex(data_obj, "preKeys", &prekeys_obj)) {
         return create_error_response(request_id, 400, "Missing required data fields");
     }
@@ -894,13 +892,14 @@ json_object* handle_protocol_register_prekeys(Client_args* args, json_object* re
         return create_error_response(request_id, 400, "preKeys must be an array");
     }
     const char* device_id = json_object_get_string(device_id_obj);
-    if (strcmp(device_id,args->deviceID)!=0) {
+    if (strcmp(device_id, args->deviceID) != 0) {
         return create_error_response(request_id, 400, "Device verification failed");
     }
     db_device_t device;
     if (db_find_device(device_id, &device) != DB_SUCCESS) {
         return create_error_response(request_id, 905, "db_find_device error");
     }
+
     // Process each prekey
     int prekey_count = json_object_array_length(prekeys_obj);
     int stored_count = 0;
@@ -909,15 +908,61 @@ json_object* handle_protocol_register_prekeys(Client_args* args, json_object* re
         json_object* prekey_obj = json_object_array_get_idx(prekeys_obj, i);
 
         json_object* pre_key_obj;
+        json_object* type_obj;
 
-        if (!json_object_object_get_ex(prekey_obj, "prekey", &pre_key_obj)) {
+        if (!json_object_object_get_ex(prekey_obj, "prekey", &pre_key_obj) ||
+            !json_object_object_get_ex(prekey_obj, "type", &type_obj)) {
             continue;  // Skip invalid prekey
         }
 
         const char* prekey = json_object_get_string(pre_key_obj);
+        int key_type = json_object_get_int(type_obj);
+
+        // Determine the key type string based on the numeric type
+        const char* key_type_str = NULL;
+        switch (key_type) {
+            case 1:
+                key_type_str = "sprekey";
+                break;
+            case 2:
+                key_type_str = "oprekey";
+                break;
+            case 3:
+                key_type_str = "pqsprekey";
+                break;
+            case 4:
+                key_type_str = "pqoprekey";
+                break;
+            default:
+                continue;  // Skip unknown key type
+        }
 
         // Store prekey in database
-        db_error_t err = db_store_prekey(device_id, prekey);
+        db_error_t err = db_store_prekey_with_type(device_id, prekey, key_type_str);
+
+        // For signed prekeys, also store the signatures if provided
+        if ((key_type == 1 || key_type == 3) && err == DB_SUCCESS) {
+            json_object* sig_obj = NULL;
+            json_object* pqsig_obj = NULL;
+
+            json_object_object_get_ex(prekey_obj, "signature", &sig_obj);
+            json_object_object_get_ex(prekey_obj, "pqsignature", &pqsig_obj);
+
+            if (sig_obj != NULL) {
+                const char* sig = json_object_get_string(sig_obj);
+                char sig_type[64];
+                snprintf(sig_type, sizeof(sig_type), "%s_sig", key_type_str);
+                db_store_prekey_with_type(device_id, sig, sig_type);
+            }
+
+            if (pqsig_obj != NULL) {
+                const char* pqsig = json_object_get_string(pqsig_obj);
+                char pqsig_type[64];
+                snprintf(pqsig_type, sizeof(pqsig_type), "%s_pqsig", key_type_str);
+                db_store_prekey_with_type(device_id, pqsig, pqsig_type);
+            }
+        }
+
         if (err == DB_SUCCESS) {
             stored_count++;
         }
@@ -931,7 +976,6 @@ json_object* handle_protocol_register_prekeys(Client_args* args, json_object* re
 
     return create_response(request_id, "register_prekeys", response_data);
 }
-
 json_object* handle_protocol_get_prekeys(Client_args* args, json_object* request) {
     json_object* id_obj;
     if (!json_object_object_get_ex(request, "id", &id_obj)) {
@@ -948,11 +992,6 @@ json_object* handle_protocol_get_prekeys(Client_args* args, json_object* request
         return create_error_response(request_id, 903, "Missing data field");
     }
 
-    // json_object* signature_obj;
-    // if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
-    //     return create_error_response(request_id, 902, "Missing signature field");
-    // }
-
     json_object* user_id_obj;
     if (!json_object_object_get_ex(data_obj, "userId", &user_id_obj)) {
         return create_error_response(request_id, 300, "Missing userId field");
@@ -967,27 +1006,50 @@ json_object* handle_protocol_get_prekeys(Client_args* args, json_object* request
         return create_error_response(request_id, 905, "db_find_device error");
     }
 
-
     const char* user_id = json_object_get_string(user_id_obj);
     char device_ids[1][64];
     int device_count = 0;
     if (db_get_user_devices(user_id, device_ids, 1, &device_count) != DB_SUCCESS) {
         return create_error_response(request_id, 400, "db_get_user_devices error");
     }
+
     json_object* prekeys_array = json_object_new_array();
     // Iterate through each device and get its prekey
     for (int i = 0; i < device_count; i++) {
-        char prekey[2048]; // Assuming the prekey size matches public_key in db_prekey_t
+        char sprekey[8192] = {0};
+        char pqsprekey[8192] = {0};
+        char oprekey[8192] = {0};
+        char pqoprekey[8192] = {0};
+        char sprekey_sig[8192] = {0};
+        char pqsprekey_sig[8192] = {0};
+        char sprekey_pqsig[8192] = {0};
+        char pqsprekey_pqsig[8192] = {0};
 
-        // Get an unused prekey for the device
+        // Get device info to retrieve identity key
         if (db_find_device(device_ids[i], &device) != DB_SUCCESS) {
             return create_error_response(request_id, 905, "db_find_device error");
         }
-        if (db_get_prekey(device_ids[i], prekey) != DB_SUCCESS) {
+
+        // Get prekeys for the device
+        if (db_get_prekey(device_ids[i], "sprekey", sprekey) != DB_SUCCESS ||
+            db_get_prekey(device_ids[i], "pqsprekey", pqsprekey) != DB_SUCCESS) {
             char error_msg[256];
-            snprintf(error_msg, sizeof(error_msg), "Failed to get prekey for device %s", device_ids[i]);
+            snprintf(error_msg, sizeof(error_msg), "Failed to get required prekeys for device %s", device_ids[i]);
             return create_error_response(request_id, 400, error_msg);
         }
+
+        // Get signatures
+        if (db_get_prekey(device_ids[i], "sprekey_sig", sprekey_sig) != DB_SUCCESS ||
+            db_get_prekey(device_ids[i], "pqsprekey_sig", pqsprekey_sig) != DB_SUCCESS ||
+            db_get_prekey(device_ids[i], "sprekey_pqsig", sprekey_pqsig) != DB_SUCCESS ||
+            db_get_prekey(device_ids[i], "pqsprekey_pqsig", pqsprekey_pqsig) != DB_SUCCESS) {
+            char error_msg[256];
+            snprintf(error_msg, sizeof(error_msg), "Failed to get signatures for device %s", device_ids[i]);
+            return create_error_response(request_id, 400, error_msg);
+        }
+        // Try to get optional one-time prekeys
+        db_get_prekey(device_ids[i], "oprekey", oprekey);
+        db_get_prekey(device_ids[i], "pqoprekey", pqoprekey);
 
         // Create a JSON object for this device's prekey
         json_object* prekey_obj = json_object_new_object();
@@ -995,11 +1057,26 @@ json_object* handle_protocol_get_prekeys(Client_args* args, json_object* request
         // Add device_id and prekey to the object
         json_object_object_add(prekey_obj, "deviceid", json_object_new_string(device_ids[i]));
         json_object_object_add(prekey_obj, "identitykey", json_object_new_string(device.public_key));
-        json_object_object_add(prekey_obj, "prekey", json_object_new_string(prekey));
+        json_object_object_add(prekey_obj, "pqidentitykey", json_object_new_string(device.pq_public_key));
+        json_object_object_add(prekey_obj, "sprekey", json_object_new_string(sprekey));
+        json_object_object_add(prekey_obj, "pqsprekey", json_object_new_string(pqsprekey));
+        json_object_object_add(prekey_obj, "sprekey_sig", json_object_new_string(sprekey_sig));
+        json_object_object_add(prekey_obj, "pqsprekey_sig", json_object_new_string(pqsprekey_sig));
+        json_object_object_add(prekey_obj, "sprekey_pqsig", json_object_new_string(sprekey_pqsig));
+        json_object_object_add(prekey_obj, "pqsprekey_pqsig", json_object_new_string(pqsprekey_pqsig));
+
+        // Add optional one-time prekeys if available
+        if (strlen(oprekey) > 0) {
+            json_object_object_add(prekey_obj, "oprekey", json_object_new_string(oprekey));
+        }
+        if (strlen(pqoprekey) > 0) {
+            json_object_object_add(prekey_obj, "pqoprekey", json_object_new_string(pqoprekey));
+        }
 
         // Add this object to the prekeys array
         json_object_array_add(prekeys_array, prekey_obj);
     }
+
     // Build response
     json_object* response_data = json_object_new_object();
     json_object_object_add(response_data, "userId", json_object_new_string(user_id));
@@ -1020,10 +1097,7 @@ json_object* handle_protocol_send_message(Client_args* args, json_object* reques
     if (!json_object_object_get_ex(request, "data", &data_obj)) {
         return create_error_response(request_id, 903, "Missing data field");
     }
-    // json_object* signature_obj;
-    // if (!json_object_object_get_ex(request, "signature", &signature_obj)) {
-    //     return create_error_response(request_id, 902, "Missing signature field");
-    // }
+
     json_object* device_id_obj;
     if (!json_object_object_get_ex(request, "deviceid", &device_id_obj)) {
         return create_error_response(request_id, 901, "Missing deviceid field");
@@ -1042,6 +1116,7 @@ json_object* handle_protocol_send_message(Client_args* args, json_object* reques
     }
     const char* target_device_id = json_object_get_string(target_device_id_obj);
     const char* data_str = json_object_to_json_string_ext(data_obj, JSON_C_TO_STRING_PLAIN);
+
     // Store message in database
     db_error_t err = db_store_message(device_id, device.user_id, target_device_id, data_str);
 
@@ -1143,7 +1218,7 @@ json_object* handle_protocol_get_messages(Client_args* args, json_object* reques
     for (int i = 0; i < count; i++) {
         char sender_id[64] = {0};
         char sender_user_id[64] = {0};
-        char message[4096] = {0};
+        char message[8192] = {0};
 
         // Get next message
         err = db_get_pending_message(device_id, sender_id, sender_user_id, message);
